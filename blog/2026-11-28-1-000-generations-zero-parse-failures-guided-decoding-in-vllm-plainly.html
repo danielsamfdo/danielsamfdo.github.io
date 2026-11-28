@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1,000 Generations, Zero Parse Failures: Guided Decoding in vLLM, Plainly | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>1,000 Generations, Zero Parse Failures: Guided Decoding in vLLM, Plainly</h1>
+<div class="meta">2026-11-28 &middot; GDE #10 / vLLM serving (structured output — guided decoding, XGrammar, whitespace trap)</div>
+<article class="post">
+<p>Ask a language model for JSON and it will give you JSON — most of the time. The rest of the time it gives you JSON with a trailing comma, a missing quote, a field that wandered off into prose, or a confident apology where the closing brace should be. In a demo, that is a shrug and a retry. In production, where the model's output feeds a parser that feeds a database that feeds a payment, it is a 2 a.m. page. The failure rate is not small, either: in the toy model in this post's notebook, an unguided small model fails to produce parseable JSON 18 times per 1,000 generations on a flat five-field object, 70 times on a nested object, and 144 times on a 50-tool function-calling schema. Guided decoding — vLLM's structured outputs — makes that number exactly zero. Not approximately zero. Zero, by construction, because the model is never allowed to emit a token that would break the schema.</p>
+<p>This is GDE post #10 in the vLLM serving series, and it closes Lane A. It is also the post with the most direct production payoff in the lane: every agent, every extraction pipeline, and every tool-calling loop you have built on top of vLLM is one malformed output away from a retry storm, and the fix is a server flag, not a bigger model.</p>
+<h2>The ELI5 version</h2>
+<p>Unguided generation is a student writing an essay with no spell-check: they know the subject, and most of the essay is fine, but one typo in the wrong place invalidates the whole thing. Guided decoding is the same student writing on a keyboard where the wrong keys are physically locked. The grammar of the output — the JSON schema, the regex, the list of allowed choices — is compiled into an automaton before generation starts. At every decode step, the engine looks at which tokens would keep the output inside the grammar and sets the logit of every other token to negative infinity. Those tokens get zero probability. They cannot be sampled, at any temperature, by any model, ever.</p>
+<p>The invariant is one sentence: <strong>the concatenation of emitted tokens is always a prefix of some string in the grammar's language.</strong> If the schema says the next character must be a quote, the only tokens the model can emit are tokens that start with a quote. The model still chooses <em>what</em> to say — the value of the field, the name of the tool, the number in the total — but it cannot choose to break the <em>shape</em> of what it says. Shape is the engine's job now; content is still the model's.</p>
+<h2>How it works: the mask, the automaton, and the backends</h2>
+<p>The engineering problem is the vocabulary. A modern model has 100,000–256,000 tokens, and the engine has to decide, at every decode step, which of them are legal under the grammar. Doing that naively — checking every token against the automaton every step — would dominate generation time and make structured output unusable. XGrammar, the backend vLLM uses by default, solves it by precomputing per-state token masks and overlapping mask construction with the GPU forward pass, so the mask for the next step is ready before the logits arrive. The paper (arXiv:2411.15100) reports up to 3.5x lower logit-masking overhead for JSON Schema and up to 10x for full context-free grammars versus the engines it replaced, with end-to-end speedups up to 14x and 80x respectively — described as near-zero-overhead structured generation.</p>
+<p><img alt="Relative masking and end-to-end cost of the engines XGrammar replaced, with XGrammar normalized to 1.0x: prior engines were 3.5x slower on JSON Schema masking, 10x slower on context-free-grammar masking, and 14x to 80x slower end to end. Figures are the XGrammar paper's reported results." src="assets/guided_backends.png" /></p>
+<p>vLLM exposes this as <strong>structured outputs</strong>, with five constraint types per request:</p>
+<ul>
+<li><code>choice</code> — the output is exactly one of a list of strings. The cheapest constraint there is.</li>
+<li><code>regex</code> — the output follows a regular expression (Rust-style regex syntax on xgrammar/guidance).</li>
+<li><code>json</code> — the output follows a JSON schema, supplied directly or derived from a Pydantic model.</li>
+<li><code>grammar</code> — the output follows a context-free grammar in EBNF.</li>
+<li><code>structural_tag</code> — a JSON schema applies inside specified tags in the generated text, the shape OpenAI's Harmony channels and multi-model tool protocols use.</li>
+</ul>
+<p>The backend is set server-side with <code>--structured-outputs-config.backend</code> and defaults to <code>auto</code>, which picks per request from the request's details. You can pin <code>xgrammar</code> or <code>guidance</code> (llguidance) explicitly; <code>outlines</code> is also available. One migration note for 0.33: <strong>lm-format-enforcer is deprecated starting in v0.33.0</strong> — it still works with a warning, requires an explicit opt-in in 0.34, and is removed in 0.35. If your deploy still names it, switch to <code>auto</code> now, and re-validate your schemas first: lm-format-enforcer uses Python-style regex while xgrammar and guidance use Rust-style regex, so the same pattern can admit different tokens on the new backend.</p>
+<p>The minimal code, offline:</p>
+<pre><code class="language-python">from vllm import LLM, SamplingParams
+from vllm.sampling_params import StructuredOutputsParams
+from pydantic import BaseModel
+
+class Invoice(BaseModel):
+    vendor: str
+    total: float
+    line_items: list[str]
+
+llm = LLM(model=&quot;google/gemma-3-4b-it&quot;)
+sp = SamplingParams(temperature=0.0, max_tokens=256,
+                    structured_outputs=StructuredOutputsParams(json=Invoice.model_json_schema()))
+outs = llm.generate([&quot;Extract the invoice fields.&quot;], sp)
+# json.loads(outs[0].outputs[0].text) parses, always — the grammar guarantees it.
+</code></pre>
+<p>Over the OpenAI-compatible server, the same schema travels in <code>response_format</code>, and the server flag is <code>--structured-outputs-config '{"backend": "xgrammar", "disable_any_whitespace": true}'</code> — that second setting matters, and it is the subject of the trap below.</p>
+<h2>The numbers: 1,000 generations, zero failures</h2>
+<p>The notebook runs the toy model: 1,000 generations per schema shape, unguided, with per-generation failure probabilities calibrated to published JSON-mode failure ranges for small models. Flat five-field object: 18 failures. Nested three-level object: 70. Fifty-tool function-calling schema: 144 — nearly one in seven calls. Guided decoding: 0, 0, and 0, because the mask makes a parse failure impossible rather than unlikely.</p>
+<p><img alt="Parse failures per 1,000 generations in the notebook's toy model: unguided generation fails 18 times on a flat object, 70 on a nested object, and 144 on a 50-tool schema; guided decoding fails zero times on all three, by construction." src="assets/guided_parse_failures.png" /></p>
+<p>Every unguided failure also costs a full regeneration. At ~180 tokens per output, the nested-schema job wastes ~14,940 tokens per 1,000 generations on outputs it throws away — 8.3% of its token budget, before the retry even succeeds — and the retry itself can fail again. The guided job pays a mask instead, and the mask is the near-zero-overhead part: the XGrammar numbers above are the reason the throughput cost of turning structured output on is measured in single-digit percent on JSON schemas, not in multiples.</p>
+<h2>XGrammar-2: the compile-time fix</h2>
+<p>XGrammar's first version made the decode step cheap. XGrammar-2 (May 2026) attacks the other end: grammar <em>compilation</em>. Compiling a schema into an automaton is a one-time cost per schema, but with 50 tools in a function-calling set it used to be a real one — 534 ms for a single complex JSON Schema, and hundreds of milliseconds across a tool set, paid on every server start and every new schema. XGrammar-2 reports up to 80x faster compilation as the tool count scales from 10 to 500, a repetition compression that takes one complex schema from 534 ms to 5.37 ms, and cross-grammar caching that reuses close to 50% of structure when compiling a 50-tool set.</p>
+<p><img alt="Grammar compile time against tool count: XGrammar v1 climbs from 41 ms at 10 tools to 812 ms at 500, while XGrammar-2 stays near flat, 3.4 ms to 10.2 ms — up to 80x faster. The single-schema headline is 534 ms down to 5.37 ms." src="assets/guided_compile.png" /></p>
+<p>For an agent server that registers dozens of tools, this is the difference between structured output being a startup tax and being free. It is also the reason the <code>structural_tag</code> constraint exists: tool-calling schemas are the biggest, most compilation-expensive grammars in production, and the tag format lets one grammar cover a whole tool protocol instead of compiling one per tool.</p>
+<h2>The whitespace trap: the grammar cannot stop a legal loop</h2>
+<p>There is one failure mode guided decoding does <em>not</em> prevent, and it is the most instructive one in this post. JSON allows any amount of whitespace between fields, so every tab and space is a legal next token — and a grammar can only forbid illegal tokens. A model that starts emitting whitespace can emit it forever, and the grammar cannot stop it, because nothing about the whitespace violates the schema. A real document-AI deployment on vLLM-TorchTPU 0.33 hit exactly this: Gemma 4 on a TPU v6e chip, extracting invoice fields into a Pydantic schema, got stuck in a whitespace loop mid-extraction.</p>
+<p>The fix is one server setting, <code>disable_any_whitespace: true</code> on the xgrammar backend, which forces compact JSON. Extraction got faster too, from 5.1 s to 4.4 s — and the token math explains why: the toy invoice JSON in the notebook is 182 tokens with whitespace allowed and 141 compact, 22.5% fewer tokens for the same fields.</p>
+<p><img alt="Tokens per invoice JSON and wall time per extraction, whitespace allowed versus compact: 182 tokens down to 141 (22.5% fewer) and 5.1 seconds down to 4.4 (13.7% faster) with disable_any_whitespace set. The timing is the cited deployment's measured result." src="assets/guided_whitespace.png" /></p>
+<p>The rule that falls out of it: <strong>if you constrain generation, cap or remove the whitespace.</strong> A second line of defense — one retry, then a plain-text fallback — is still worth having, because the model can still produce a <em>valid</em> JSON object with wrong values. Guided decoding guarantees shape, never truth. A schema-valid invoice with the wrong total is still a wrong invoice; validate the values after parsing, the way the deployment above checks quantity × price against the subtotal.</p>
+<h2>When guided decoding loses</h2>
+<p>Structured output is the wrong tool in three situations. First, free-form generation: if the output is prose, a summary, or a chat reply, a schema adds cost and buys nothing — the constraint only pays when a parser consumes the output. Second, schemas the model cannot fill: if the model does not know the answer, the grammar forces it to emit <em>something</em> schema-valid, which is a confident hallucination in a well-formed envelope. A schema makes wrong answers look right. Third, very large or deeply recursive schemas on the decode path: compile time is now cheap, but a grammar with thousands of states still costs mask memory per request — measure it before putting a 500-tool schema on a latency SLO.</p>
+<p>The decision rule is one sentence: if a parser, a database, or another agent consumes the output, constrain it; if a human reads it, do not.</p>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>Unguided JSON fails at production rates.</strong> The toy model: 18/1,000 on a flat object, 70/1,000 nested, 144/1,000 on a 50-tool schema — and every failure costs a full regeneration, ~8% of the token budget on the nested case.</li>
+<li><strong>Guided decoding makes failure impossible, not unlikely.</strong> The grammar compiles to an automaton; illegal tokens get logit −inf. The output is always a prefix of a valid string. Zero parse failures in 1,000 generations, by construction.</li>
+<li><strong>The mask is near-free.</strong> XGrammar reports 3.5x lower masking overhead on JSON Schema and 10x on CFGs versus prior engines, with end-to-end speedups up to 14x/80x. XGrammar-2 cuts compile time up to 80x — one complex schema 534 ms → 5.37 ms.</li>
+<li><strong>Cap the whitespace.</strong> JSON's legal whitespace is a loop the grammar cannot stop. <code>disable_any_whitespace: true</code> took a real deployment from 5.1 s to 4.4 s per extraction and 182 tokens to 141.</li>
+<li><strong>Migrate off lm-format-enforcer now.</strong> Deprecated in vLLM 0.33.0, opt-in in 0.34, removed in 0.35 — and the regex dialect changes from Python-style to Rust-style when you switch, so re-validate schemas.</li>
+<li><strong>Shape is guaranteed; truth is not.</strong> A schema-valid invoice can still have the wrong total. Validate values after parsing.</li>
+</ul>
+<p><em>Honesty note: parse-failure rates and token counts are this notebook's toy model, calibrated to published JSON-mode failure ranges — not a measured vLLM run; the real vLLM calls are in the notebook's last cell and need a GPU box. XGrammar/XGrammar-2 figures are the papers' and project's reported results. The 5.1→4.4 s whitespace fix is one deployment's measured result (Nov 2026, Gemma 4 on TPU v6e via vLLM-TorchTPU 0.33). vLLM 0.33 structured-outputs behavior verified against docs.vllm.ai (stable) on Nov 28, 2026. No Meta content per the standing exclusion.</em></p>
+<p><em>Companion notebook: <code>guided_decoding_vllm.ipynb</code> — parse-failure simulation, retry cost, XGrammar-2 compile scaling, whitespace math, and the 0.33 config guard, all exec-tested.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/guided_decoding_vllm.ipynb">guided_decoding_vllm.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

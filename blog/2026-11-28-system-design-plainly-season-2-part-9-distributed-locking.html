@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 2, Part 9: Distributed Locking | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 2, Part 9: Distributed Locking</h1>
+<div class="meta">2026-11-28 &middot; System design (distributed locking) — Season 2, Part 9</div>
+<article class="post">
+<p>You acquired the lock. You did the work. You released the lock. Two clients still wrote to the same file, and one of them clobbered the other. Nobody crashed. No error logged. The data is just wrong.</p>
+<p>That is the distributed locking problem, and it is not the problem most people think it is. Acquiring a lock is the easy 5% — one atomic command, <code>SET key value NX PX 30000</code>, and any key-value store will do it. The hard 95% is everything <em>after</em> acquisition. Networks pause. Processes freeze. Clocks drift. The holder can lose the lock without knowing it lost the lock, and that gap is where the corruption lives. This post is about the gap — and about the one mechanism that actually closes it.</p>
+<h2>The ELI5 version</h2>
+<p>A distributed lock is a bathroom key on a hook. One key, one person inside at a time. In a single building that works: you take the key, you lock the door, you return the key. Now imagine the building is a city and the key is a text message that says "you have the key." You get the text, you walk to the bathroom, and halfway there you fall asleep for an hour. Meanwhile the building decides you must have died — you have not answered in 30 seconds — and texts the key to someone else. You wake up, still holding your text that says you have the key, and walk in while the other person is inside. The lock did exactly what it was designed to do, and two people are in the bathroom anyway.</p>
+<p>The fix is not a better key. It is a number on the door. Every time the building hands out the key, it hands out a bigger number: 41, then 42, then 43. The bathroom door remembers the biggest number it has seen and refuses anyone carrying a smaller one. You wake up with number 41, the door has already seen 42, and it does not open for you. That number is a <strong>fencing token</strong>, and it is the only part of distributed locking that does not depend on time behaving itself.</p>
+<h2>Why a lease alone doesn't save you</h2>
+<p>The standard fix for a dead holder is a lease: the lock has a TTL, so if the holder dies, the lock expires and someone else can take it. Walk the timeline that breaks it:</p>
+<ol>
+<li>Client A acquires the lock with a 30-second lease.</li>
+<li>Client A hits a stop-the-world GC pause. Or its host gets descheduled. Or the network partitions it.</li>
+<li>30 seconds pass. The lease expires. The lock service hands the lock to Client B.</li>
+<li>Client B does its work and writes to storage.</li>
+<li>Client A wakes up from its pause. It still believes it holds the lock. It writes to storage too.</li>
+</ol>
+<p>Now both A and B wrote. The lease handled the <em>crash</em> case. It did nothing for the <em>pause</em> case, because a paused process cannot tell it was paused. A 30-second JVM stop-the-world pause is not exotic. Neither is a hypervisor freezing a VM to migrate it. This is the GC-pause split-brain, and it is the heart of Martin Kleppmann's critique of using locks for correctness: safety cannot be derived from timing assumptions, because a holder can go quiet without dying, and no TTL can be tuned against an unbounded pause.</p>
+<p><img alt="Timeline of the GC-pause split-brain: A holds a 30-second lease from t=0, freezes in a GC pause at t=10, the lease expires at t=30, B takes the lock and writes at t=35, A wakes at t=45 and writes at t=50 with a lock it no longer holds." src="assets/lock_splitbrain_timeline.png" /></p>
+<p>The notebook quantifies it with a toy model: pause durations exponential with an 8-second mean. At a 30-second TTL, 2.35% of lock holds end in a false expiry — the holder was paused, not dead. At 1,000 lock holds a day, that is ~24 split-brain windows a day. Shorten the TTL to 10 seconds and the false-expiry rate jumps to 28.7%. Lengthen it to 60 seconds and it falls to 0.06% — but now a genuinely dead holder blocks everyone for a full minute. That is the TTL dilemma, and no value of the TTL resolves it: short leases evict the living, long leases wait on the dead.</p>
+<p><img alt="The TTL dilemma: probability a holder is paused past the TTL falls from 53.5% at a 5-second TTL to 0.06% at 60 seconds, while recovery time after a real crash grows in lockstep with the TTL. Pause durations are exponential with an 8-second mean in the notebook's toy model." src="assets/lock_ttl_tradeoff.png" /></p>
+<h2>Redlock: the quorum answer, and its limits</h2>
+<p>The single-node TTL lock has a second failure mode: the lock store itself. If you hold a lock on one Redis master and that master fails over to a replica that has not yet received the lock — Redis replication is asynchronous — the promoted replica has no record of it, and a second client takes the same lock. Redlock, proposed by Redis creator Salvatore Sanfilippo, removes the single point of failure by spreading the decision across five independent masters with no replication between them. A client acquires the lock on a majority (at least 3 of 5) within the TTL, and the effective validity is the TTL minus the time spent acquiring, with a small allowance for clock drift. Any two majorities of five must overlap by at least one node, so two clients cannot both hold a majority at once.</p>
+<p>The availability arithmetic is the payoff. A single Redis node at 99% uptime leaves the lock unavailable 5,256 minutes a year. A five-node Redlock quorum, with each node still only 99% up, leaves it unavailable 5.18 minutes a year — a 1,000x improvement from the same mediocre nodes, because the quorum only needs three of them. A three-node etcd quorum at 99.9% per node is down 1.58 minutes a year.</p>
+<p><img alt="Lock unavailability in minutes per year on a log scale: a single Redis node at 99% is down 5,256 minutes, at 99.9% down 525.6, a five-node Redlock quorum with 99% nodes down 5.18, and a three-node etcd quorum with 99.9% nodes down 1.58." src="assets/lock_quorum_availability.png" /></p>
+<p>But Redlock does not fix the pause problem. Kleppmann's critique applies to it directly: Redlock's correctness leans on clock behavior — the validity window is computed from elapsed wall-clock time, and a node's clock jumping forward (a bad NTP sync, a VM pause-and-resume) can expire a lock early on one node while the others still believe it is held. Sanfilippo published a rebuttal, and the disagreement is largely about which system model is fair to assume. The practical rule survives the debate, and it is a distinction every interviewer is listening for: <strong>efficiency locks versus correctness locks.</strong> If losing the lock costs only efficiency — two workers both regenerate the same cache entry, some CPU wasted, no harm done — a single Redis key with a TTL is fine, and Redlock is plenty. If losing the lock costs correctness — a double payment, a corrupted ledger, two writers to the same file — a TTL key is not enough, and neither is Redlock on its own.</p>
+<h2>Fencing tokens: the part that actually closes the hole</h2>
+<p>The fix does not live in the lock service. It lives at the resource being protected. The lock service hands out a monotonically increasing number with every grant. Every write to the protected resource carries the number its holder was granted. The resource remembers the highest number it has accepted and rejects anything lower. The paused holder's late write arrives with a stale token and is refused — no clock, no TTL, no trust in timing required.</p>
+<p><img alt="Four writes to a protected resource: A with token 41 accepted, B with token 42 accepted, A again with stale token 41 rejected, B with token 43 accepted. The resource remembers the highest token seen, 43, and refuses anything lower." src="assets/lock_fencing.png" /></p>
+<p>The notebook replays it: A writes with token 41 (accepted), B takes over with 42 (accepted), A wakes from its pause and writes with 41 again (rejected), B writes with 43 (accepted). The lock service's job is now only to hand out increasing numbers — which is a consensus problem, and consensus is exactly what etcd and ZooKeeper are built for. That is why the strong design is two pieces, not one: <strong>consensus makes the lock state correct, fencing makes the critical section correct.</strong> A design needs both. ZooKeeper's sequential ephemeral nodes and etcd's leases with revision numbers give you the monotonic token almost for free — the fencing token is the lock's version number, and the resource checks it on every write.</p>
+<p>Three details that complete the picture:</p>
+<ul>
+<li><strong>Renewal, not just expiry.</strong> A lease that is never renewed is a countdown to a false expiry. etcd renews at TTL/3 — a 9-second lease heartbeats every 3 seconds, and three missed heartbeats end it. The renewal interval, not the TTL, is the number that decides how fast a dead holder is detected, and it is bounded and observable.</li>
+<li><strong>Detection speed is a separate axis.</strong> Gossip-based failure detection (Consul, SWIM) spots a dead node in ~2 seconds at 10,000 nodes; Eureka's 30-second heartbeat plus 90-second eviction leaves a stale entry directing traffic for 90 seconds — a 45x gap in how long a dead service keeps receiving requests. The lock's TTL and the detector's speed are different knobs, and both show up in your stale-entry math.</li>
+<li><strong>Release must be owner-checked.</strong> Releasing a lock must verify the stored value still matches the releaser's unique token, atomically — a Lua script on Redis, a compare-and-swap elsewhere. A client that deletes a key it no longer owns has just handed the next holder's lock to a stranger.</li>
+</ul>
+<h2>Why it breaks: the failure modes, ranked</h2>
+<ul>
+<li><strong>The pause, not the crash.</strong> Crashes are the failure mode everyone designs for; pauses are the one that corrupts data, because the holder survives and keeps writing. Any design whose safety argument contains the words "within 30 seconds" is betting against GC, scheduling, and hypervisors.</li>
+<li><strong>The clock jump.</strong> NTP corrections, VM suspend-resume, and manual clock changes can move a node's clock by more than the TTL. Redlock's validity window is computed from wall-clock elapsed time, and a jump breaks the arithmetic on that node alone — silently.</li>
+<li><strong>The async replica.</strong> A single-master lock with asynchronous replication hands the same lock to two clients across a failover, in a window measured in milliseconds — small enough to pass every test, large enough to corrupt production data once a year.</li>
+<li><strong>The stale release.</strong> Releasing without checking ownership deletes someone else's lock. It is a one-line bug with a one-line fix (check-and-delete atomically), and it shows up in production more often than any of the exotic ones.</li>
+<li><strong>The wrong lock for the job.</strong> An efficiency lock used for correctness is the most common failure of all: the system works for months, because the failure needs a pause <em>and</em> a contested write in the same window, and then it fails in the way that cannot be retried — the data is already wrong.</li>
+</ul>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>Acquisition is the easy 5%.</strong> <code>SET key value NX PX 30000</code> is one command. Everything after acquisition — pauses, clock drift, failover — is the other 95%.</li>
+<li><strong>A lease cannot survive a pause.</strong> Toy model: at a 30 s TTL with 8 s mean pauses, 2.35% of holds end in false expiry — ~24 split-brain windows a day at 1,000 holds. No TTL value fixes it; short leases evict the living, long leases wait on the dead.</li>
+<li><strong>Quorums fix the lock store, not the holder.</strong> Five-node Redlock with 99% nodes is down 5.18 min/yr versus 5,256 for a single node — a 1,000x availability win — but it still leans on wall-clock time, which is Kleppmann's critique.</li>
+<li><strong>Fencing tokens close the hole.</strong> A monotonically increasing token, checked by the protected resource on every write, rejects the paused holder's late write with no clock and no TTL involved.</li>
+<li><strong>Two pieces, not one.</strong> Consensus (etcd, ZooKeeper) makes the lock state correct; fencing makes the critical section correct. Efficiency locks can be a TTL key; correctness locks need both.</li>
+<li><strong>Renew at TTL/3, release with check-and-delete.</strong> Detection speed is its own axis — gossip ~2 s versus Eureka's 90 s stale window — and an unchecked release deletes someone else's lock.</li>
+</ul>
+<p><em>Follow for the next part — Season 2, Part 10 closes the season with timeouts, retries, and circuit breakers — on <a href="https://dev.to/danielsamfdo">dev.to/danielsamfdo</a>.</em></p>
+<p><em>Honesty note: all simulation numbers are this notebook's toy-model measurements, not production telemetry — pause durations exponential with an 8-second mean, node uptimes as stated. Field figures cited: Raft/Paxos quorum logic (Parts 1–2 of this season), Redlock's five-node majority and validity arithmetic (Sanfilippo), Kleppmann's 2016 analysis and the Sanfilippo rebuttal, Consul gossip detection ~2 s at 10k nodes, Eureka 30 s heartbeat / 90 s eviction, etcd TTL/3 renewal. No Meta content per the standing exclusion.</em></p>
+<p><em>Companion notebook: <code>distributed_locking.ipynb</code> — quorum availability, split-brain Monte Carlo, fencing-token replay, Redlock acquire simulation, all exec-tested.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/distributed_locking.ipynb">distributed_locking.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
