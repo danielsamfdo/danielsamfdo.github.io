@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>One Decorator, 6x Faster: JAX Basics for Inference in 30 Minutes | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>One Decorator, 6x Faster: JAX Basics for Inference in 30 Minutes</h1>
+<div class="meta">2026-11-29 &middot; GDE #11 / JAX basics for inference (jit, grad, sharding — Lane B)</div>
+<article class="post">
+<p>JAX is the library behind most of Google's AI stack — the same numerical core that trains Gemma and runs on TPUs — and it fits in three ideas: <code>jit</code> compiles your function, <code>grad</code> differentiates it, and sharding splits it across devices. This is GDE post #11, the first post in Lane B, and it is the one the rest of the lane stands on: every Gemma, Keras, and TPU post that follows assumes you can read these three transformations. The good news is that thirty minutes is enough, because JAX is not a framework you learn — it is three function transformations you compose.</p>
+<p>The numbers below are measured, not quoted: every figure in this post comes from the companion notebook, run on this machine with JAX 0.12.1 (released November 18, 2026) on a single CPU. The headline: a fused elementwise chain runs 6.13x faster under <code>jit</code> — 416.1 ms eager, 67.9 ms compiled — while a bare 4096×4096 matmul only improves 1.21x, because a single BLAS call is already fast and there is nothing to fuse. That split is the whole lesson about when <code>jit</code> pays.</p>
+<h2>The ELI5 version</h2>
+<p>Think of NumPy as a chef who cooks one ingredient at a time and washes the pan between each step. <code>jax.jit</code> is the same chef with a prep list: it watches the whole recipe first, then cooks everything in one pass, in one pan, without the trips back to the sink. The recipe is your Python function; the watching is called <em>tracing</em>; the one-pass cooking is XLA compiling the traced operations into a single fused kernel.</p>
+<p><code>jax.grad</code> is the same trick applied backwards. You write the forward computation — a loss, a score, a simulation — and JAX hands you a function that computes its gradient, exactly, by differentiating the traced operations. No finite differences, no hand-written backward pass, and it composes: <code>grad(grad(f))</code> is the second derivative, <code>jit(grad(f))</code> is a compiled gradient step, and <code>vmap(grad(f))</code> is per-example gradients for a whole batch in one call.</p>
+<p>Sharding is the third idea and the simplest to state: when one device cannot hold the model, you cut the model up and put the pieces on different devices. JAX 0.12 makes this explicit — <code>pmap</code> is now implemented as <code>jit(shard_map)</code> and is in maintenance mode, so new code should use <code>shard_map</code> and <code>NamedSharding</code> directly.</p>
+<h2>jit: what it does, what it costs</h2>
+<p><code>jit</code> traces your function with abstract values — shapes and dtypes, not data — lowers the trace to XLA, and compiles it. The first call pays the compile tax: 1.22 seconds on this box for the chain above, versus 67.9 ms per steady-state call. That tax is why <code>jit</code> is a serving decision, not a free lunch: if you call the function once, eager is faster. If you call it in a loop — and inference is a loop — the tax amortizes fast. The break-even for the chain is call 4.</p>
+<p><img alt="Eager versus jitted time per call on this machine: a 4096x4096 matmul improves 1.21x, the fused elementwise chain 6.13x, and a small gradient step 1,780x — the last one is Python dispatch overhead disappearing, not compute." src="assets/jax_jit_speedup.png" /></p>
+<p>The gradient-step number deserves a careful read, because it is the most dramatic and the easiest to misread. A 512×64 linear-loss gradient step takes 17.80 ms eager and 0.01 ms jitted — a 1,780x ratio — but the compute is two million FLOPs, which is microseconds either way. What <code>jit</code> removed is Python dispatch: the eager version pays interpreter overhead on every small op, and the jitted version pays it once, at trace time. In a training loop that runs that step ten thousand times, the eager version spends three minutes on dispatch; the jitted version spends a tenth of a second. That is why <code>jax.jit(jax.grad(loss))</code> is the standard recipe, straight from the JAX docs.</p>
+<p><img alt="The compile tax and the break-even: the first call costs 1.22 s, steady state is 67.9 ms per call, and a recompile on a new shape costs 0.13 s — the chain pays for its compile by call 4." src="assets/jax_compile_cost.png" /></p>
+<p>Three rules keep <code>jit</code> predictable. First, shapes are part of the compiled program: call a jitted function with a new shape and it recompiles — 0.13 s on this box, cheap, but a loop over varying sequence lengths recompiles on every length, so pad to buckets. Second, Python side effects do not survive tracing: a <code>print</code> inside a jitted function fires once, at trace time, and never again; a global counter stays at its traced value. Third, control flow on traced values needs <code>lax.cond</code> / <code>lax.scan</code> — a plain Python <code>if</code> on an array branches at trace time on the abstract value, which is not what you want.</p>
+<h2>grad: exact, and composable to any order</h2>
+<p>The notebook checks <code>grad</code> against the analytic answer for <code>sum(sin(x)^2)</code>, whose derivative is <code>sin(2x)</code>. Maximum absolute error: 5.96e-08 — below float32 epsilon (1.19e-07), i.e. exact to the precision of the arithmetic. The second derivative of x³ at 2.0 comes back as exactly 12.0. These are not party tricks; they are the reason JAX is trusted for the backward pass in the first place.</p>
+<p><img alt="jax.grad against the analytic derivative sin(2x), and the gradient error against float32 epsilon: the gradient is exact to 5.96e-08, and the second derivative of x cubed at 2.0 is exactly 12.0." src="assets/jax_grad_accuracy.png" /></p>
+<p>For inference, <code>grad</code> matters in two places. The first is evaluation: per-example gradients — <code>jax.vmap(jax.grad(loss), in_axes=(None, 0, 0))</code> — give you a (128, 8) gradient matrix for 128 examples in one call, which is how you measure influence, debug a bad example, or build a gradient-based data filter without a Python loop. The second is the new <code>with_logs</code> option in 0.12.1: <code>jax.grad(f, with_logs=True)</code> returns the gradient plus backward-pass logs, so you can see what the backward pass did without dropping down to <code>jax.vjp</code>.</p>
+<h2>Sharding: a memory decision first</h2>
+<p>Sharding is decided by arithmetic, not by fashion. Gemma 3 4B is 8.6 GB in bf16 — it fits on one device with room for a KV cache, and sharding it would only add communication. Gemma 3 27B is 54.4 GB in bf16 — it does not fit a 40 GB A100, and in fp32 (108.8 GB) it does not fit an 80 GB H100 either. That is when you shard: two-way tensor parallelism for the 27B in bf16, three or more ways in fp32. The notebook shows the mechanism on one CPU device — a <code>Mesh</code>, a <code>NamedSharding</code> with <code>PartitionSpec("x")</code>, and <code>jit</code> with explicit <code>in_shardings</code>/<code>out_shardings</code> — and the same code runs unchanged on eight TPU cores, which is the point: you declare the placement, XLA does the communication.</p>
+<p><img alt="Weight memory for Gemma 3 4B and 27B in bf16 and fp32 against 40 GB and 80 GB device lines: 4B fits anywhere, 27B bf16 needs two devices, 27B fp32 needs three or more." src="assets/jax_sharding_memory.png" /></p>
+<p>Two 0.12 changes to know. The legacy GSPMD partitioner is gone — JAX now always uses the Shardy partitioner, which has been the default for about a year. And <code>jax.pmap</code> is now a wrapper around <code>jit(shard_map)</code>, with the old C++ pmap infrastructure removed entirely, along with <code>device_put_sharded</code> and <code>device_put_replicated</code>. If your code still calls <code>pmap</code>, it works, but the migration guide says to move to <code>shard_map</code> — and this post's notebook is written that way.</p>
+<h2>When JAX loses</h2>
+<p>Three situations. First, a single call: the 1.22 s compile tax beats any per-call saving, so one-off scripts should stay eager. Second, shape-varying loops with no bucketing: every new shape recompiles, and the tax can exceed the saving. Third, code that is mostly Python — string processing, dict juggling, I/O — gains nothing from XLA and loses readability to tracing rules. JAX is a numerical-computing library that happens to run models; it is not a general-purpose accelerator for arbitrary Python.</p>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>jit pays where fusion and dispatch dominate.</strong> Elementwise chain 6.13x, gradient step 1,780x (dispatch, not compute), bare matmul only 1.21x — a single BLAS call is already fast.</li>
+<li><strong>The compile tax amortizes in 4 calls.</strong> First call 1.22 s, steady state 67.9 ms, recompile on a new shape 0.13 s. Pad variable-length inputs to buckets or the recompile tax eats the win.</li>
+<li><strong>grad is exact to float32 epsilon.</strong> Max error 5.96e-08 against the analytic derivative; second derivative exact. <code>jit(grad(loss))</code> is the standard training-step recipe, and <code>vmap(grad)</code> gives per-example gradients in one call.</li>
+<li><strong>Sharding is memory arithmetic.</strong> Gemma 3 4B bf16 (8.6 GB) fits one device; 27B bf16 (54.4 GB) needs two; 27B fp32 (108.8 GB) needs three or more. Declare placement with <code>NamedSharding</code>; XLA handles the communication.</li>
+<li><strong>0.12.1 is the version to pin.</strong> Released November 18, 2026: <code>pmap</code> is now <code>jit(shard_map)</code>, the Shardy partitioner is the only partitioner, and <code>grad</code> gains a <code>with_logs</code> option.</li>
+</ul>
+<p><em>Honesty note: all timing figures are this notebook's measurements on one CPU with JAX 0.12.1 — TPU/GPU speedups differ, and the 1,780x gradient-step ratio is Python dispatch overhead disappearing, not compute. Gemma 3 parameter counts are the published 4.3B/27.2B figures; memory is weights only, before KV cache and activations. JAX 0.12.1 changelog details verified against docs.jax.dev on Nov 29, 2026. No Meta content per the standing exclusion.</em></p>
+<p><em>Companion notebook: <code>jax_basics_inference.ipynb</code> — jit speedup measurement, compile tax and break-even, grad accuracy and grad-of-grad, vmap per-example gradients, NamedSharding with jit, all exec-tested on JAX 0.12.1.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/jax_basics_inference.ipynb">jax_basics_inference.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

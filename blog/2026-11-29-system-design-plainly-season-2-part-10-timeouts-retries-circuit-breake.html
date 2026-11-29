@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 2, Part 10: Timeouts, Retries & Circuit Breakers | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 2, Part 10: Timeouts, Retries & Circuit Breakers</h1>
+<div class="meta">2026-11-29 &middot; System design (timeouts, retries & circuit breakers) — Season 2, Part 10</div>
+<article class="post">
+<p>Season 2 closes with the three patterns that decide whether one slow dependency takes your whole system down with it. Parts 1–9 gave you the machinery for agreeing (leader election, consensus), coordinating (transactions, sagas), and finding each other (gossip, service discovery, locking). This part is about what happens when the machinery is <em>slow</em> — and the season's benchmark hook is the ugliest one yet: five layers that each retry three times turn one user request into 243 downstream calls. The patterns are individually trivial. Composed wrong, they are the outage.</p>
+<p>The numbers below come from the companion notebook's seeded simulation (seed 42, 20,000 requests): a dependency with 50 ms median latency, 5% transient 503s, and a slow phase where 20% of requests take 3 seconds. The headline result: naive retries buy 4 points of success and cost 1.44x load; a 10% retry budget keeps three-quarters of that gain at 1.10x load; and a circuit breaker cuts wasted calls in a 60-second outage from 6,000 to 618.</p>
+<h2>The ELI5 version</h2>
+<p>A timeout is a promise you make to yourself: <em>I will wait this long, and not a second longer.</em> Without one, a slow dependency holds your thread, your connection, and your memory until it feels like answering — and while it holds them, your other requests queue behind it. That is a cascading failure: the dependency did not crash, it just got slow, and slowness spread like a cold through every service that called it.</p>
+<p>A retry is a second chance: the request failed, maybe it was a blip, try again. The trap is that retries multiply. If your service retries 3 times, and the service <em>you</em> called retries 3 times, and the service <em>it</em> called retries 3 times, one user request becomes 27 calls to the database at the bottom — and if the database is the thing that is struggling, you just tripled its load at the worst possible moment.</p>
+<p>A circuit breaker is the fuse box. When failures pass a threshold, it opens and every call fails fast, immediately, without touching the dependency at all. The dependency gets quiet time to recover; your callers get an instant error instead of a timeout; and after a cooling-off period the breaker lets a few probe calls through to check whether the dependency is healthy again. It is the only one of the three patterns that <em>reduces</em> load during an outage instead of adding to it.</p>
+<h2>Timeouts: size from the tail, not the median</h2>
+<p>Every network call needs three timeouts, not one: a connect timeout (how long to establish the connection — short, under a second on a LAN), a per-attempt request timeout (how long one call may take), and an overall deadline (the total budget for the whole operation, retries included). The per-attempt timeout is the one people get wrong, because they size it from the average. The average is 50 ms here. The p99 is 203 ms and the p99.9 is 314 ms — and the timeout has to sit above the tail, or it starts killing healthy requests.</p>
+<p><img alt="Latency distribution of the simulated dependency with p99 at 203 ms and p99.9 at 314 ms: a 200 ms timeout falsely kills 1.07% of healthy requests, 500 ms kills 0.01%, and 1,000 ms kills none." src="assets/cb_timeout_sizing.png" /></p>
+<p>The AWS Builders' Library rule, and the one this post uses: pick an acceptable false-timeout rate — say 0.1% — and set the timeout at the matching latency percentile, here p99.9. A 200 ms timeout looks generous against a 50 ms median and still kills 1.07% of healthy requests; at 100 requests a second, that is a false failure every second, all day. The timeout is not a guess about how fast the dependency <em>should</em> be; it is a statement about how much of its real latency distribution you are willing to amputate.</p>
+<p>And the deadline matters more than the timeout. A 2-second deadline with 400 ms attempts and 50 ms of backoff fits four attempts (4×400 + 3×50 = 1,750 ms). If the remaining deadline cannot fit another attempt, do not start one — a call that begins with 100 ms left and a 400 ms timeout is work on a request whose caller has already given up. Propagate the remaining deadline downstream (gRPC does this natively with its deadline header) so no service does work for a caller that has left.</p>
+<h2>Retries: the multiplier nobody budgets</h2>
+<p>The simulation replays the same bad afternoon four ways. With a 1-second timeout and no retry, 76.1% of requests succeed — the honest number, because the 20% slow phase cannot answer inside a second and the 5% transient failures are unrecovered. Add three naive immediate retries and success rises to 80.0% — but mean downstream load rises to 1.44x per request, and during a real outage that 1.44x lands on a dependency that is already drowning. Cap retries at 10% of traffic and success is 76.9% at 1.10x load: three-quarters of the gain for a quarter of the cost.</p>
+<p><img alt="Retry amplification across layers: 3 attempts at one layer is 3 calls, at three layers 27, at five layers 243 — and the simulation shows naive retry at 1.44x load versus 1.10x with a 10% retry budget." src="assets/cb_retry_amplification.png" /></p>
+<p>The arithmetic behind the 243x is the season's sharpest hook. Three layers deep, three attempts each: 3×3×3 = 27 calls to the bottom layer per user request. Five layers: 243. The AWS Builders' Library states the five-layer version explicitly, and it is the reason the composition rule is absolute: <strong>retry at exactly one layer.</strong> Pick the application or the mesh, never both — a sidecar that retries under an application that retries is two layers of the same mistake. And retry only what is retryable: transient 5xx and timeouts on idempotent operations, never a 4xx, never a non-idempotent write without an idempotency key. A retried payment without a key is a double charge with a retry budget.</p>
+<p>Retries also need backoff with jitter. Three immediate retries are the worst row in the experiment: every failed attempt is instantly replaced, the connection pool saturates again, and success falls below the no-retry baseline. Exponential backoff spreads the retries out; full jitter — randomizing each delay across the full backoff window — stops a thousand clients that failed together from retrying together, which is the thundering herd that turns a blip into a second outage.</p>
+<h2>Circuit breakers: the only pattern that sheds load</h2>
+<p>During a 60-second outage at 100 requests a second, with a 1-second timeout and no breaker, the system makes 6,000 wasted calls and holds 6,000 thread-seconds of work that was never going to succeed. With a breaker — trip at 50% failures over the last 100 calls, open for 10 seconds, three probe calls in half-open — the same outage costs about 618 calls. That is 9.7x fewer wasted calls, and the thread-seconds fall by the same factor, which is what actually keeps the rest of the system alive: the breaker protects the <em>caller</em>, not the dependency.</p>
+<p><img alt="Wasted downstream calls in a 60-second outage at 100 requests per second: 6,000 with no breaker, about 618 with a breaker that trips at 50% failures and opens for 10 seconds." src="assets/cb_breaker_outage.png" /></p>
+<p>The three states are a small state machine with one hard tuning problem. Closed: calls flow, failures counted over a sliding window (Resilience4j's default: the last 100 calls, minimum 10 before evaluating, trip at 50%). Open: every call fails fast for the cooling-off period — 10 seconds is a common starting point, and it should be long enough for the dependency to actually recover, not just long enough to feel decisive. Half-open: a few probe calls are allowed through; if they succeed, the breaker closes, and if they fail, it opens again. The tuning trap is a window that is too wide to trip — a breaker that needs 100 failures to notice an outage that lasts 60 seconds at 100 requests a second will notice it after it is over.</p>
+<h2>Composition: one pipeline, one deadline, one owner per job</h2>
+<p>The three patterns plus the bulkhead from Part 5 compose in a fixed order, outermost to innermost on the caller side: bulkhead caps concurrent calls to the dependency <em>including</em> retries; the breaker sees the final outcome after retries and stops calling a dependency that is clearly down; retry with backoff and jitter absorbs brief transients, bounded by a retry budget; the per-attempt timeout bounds each individual call, set from the dependency's p99. On the callee side, a rate limit per tenant at the edge, then admission control that sheds excess work with a fast 503 and a Retry-After. And running through both: the single deadline that propagates downstream.</p>
+<p><img alt="Caller-side composition order — bulkhead, breaker, retry, timeout — with one deadline flowing through all four, and series availability: three 99.9% services in a chain give 99.7% (1,575 minutes of downtime a year)." src="assets/cb_composition.png" /></p>
+<p>The availability arithmetic is why composition matters at all. Three services at 99.9% in a chain do not give 99.9% — they give 99.9%³ = 99.700%, or 1,575 minutes of downtime a year, against 525.6 minutes for a single 99.9% service. Three at 99.0% give 97.03%, or 15,611 minutes — nearly eleven days. Every hop multiplies the failure, not the uptime, which is why the resilience patterns are not optional garnish on a distributed system: they are the difference between a chain that holds and a chain whose weakest link sets the availability of everything above it.</p>
+<h2>Why it breaks: the failure modes, ranked</h2>
+<ul>
+<li><strong>The retry storm.</strong> The most common production outage of the three patterns: a dependency slows, every caller retries, load multiplies, the dependency slows further. Positive feedback, exactly as the Google SRE book defines cascading failure. The fix is a budget, not a hope.</li>
+<li><strong>Timeout inversion.</strong> An inner timeout longer than the outer deadline means a service works on a request whose caller has already timed out and left. The work is wasted, the thread is held, and the caller never sees the answer.</li>
+<li><strong>Two layers retrying.</strong> Application retries under mesh retries, or client retries over server retries: 3×3 = 9 calls where the design assumed 3, and nobody's dashboard shows it because each layer reports its own attempts as normal.</li>
+<li><strong>The breaker that never trips.</strong> A sliding window wider than the outage, a failure-rate threshold set from the good days, a minimum-calls floor the traffic never reaches. The breaker is configured, tested in staging, and useless in production.</li>
+<li><strong>Retries without idempotency.</strong> A retried non-idempotent write is a duplicate charge, a duplicate order, a duplicate side effect — and the retry that caused it looked like a success on every dashboard.</li>
+</ul>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>Timeouts come from the tail.</strong> Median 50 ms, p99.9 314 ms: a 200 ms timeout falsely kills 1.07% of healthy requests. Pick a false-timeout rate and set the timeout at that percentile.</li>
+<li><strong>Retries buy 4 points and cost 1.44x load.</strong> In the simulation, naive retries took success from 76.1% to 80.0%; a 10% retry budget kept 76.9% at 1.10x. Retries fix transients, never slowness.</li>
+<li><strong>Amplification is multiplicative across layers.</strong> Three layers × three attempts = 27 calls; five layers = 243. Retry at exactly one layer, with backoff, jitter, and a budget — and only idempotent operations.</li>
+<li><strong>The breaker is the only pattern that sheds load.</strong> 6,000 wasted calls in a 60-second outage became ~618 — 9.7x fewer, and 6,000 thread-seconds held became 618.</li>
+<li><strong>Compose in a fixed order, under one deadline.</strong> Bulkhead, breaker, retry, timeout — outermost to innermost — with the deadline propagated downstream. Three 99.9% services in series give 99.7%, not 99.9%.</li>
+</ul>
+<p><em>Follow for Season 3 — "System Design, Plainly — Season 3: Data in Motion &amp; at Rest" starts tomorrow with message queues: at-least-once vs exactly-once — on <a href="https://dev.to/danielsamfdo">dev.to/danielsamfdo</a>.</em></p>
+<p><em>Honesty note: all simulation numbers are this notebook's toy-model measurements, not production telemetry — lognormal latency (median 50 ms), 5% transient failures, a 20% slow phase at 3 s, seed 42, N=20,000. Field figures cited: AWS Builders' Library timeout-at-p99.9 rule and the 243x five-layer retry figure, Resilience4j defaults (100-call window, 10-call minimum, 50% threshold, 10 s open), the Google SRE book's cascading-failure definition, and the composition order from the resilience-patterns literature. No Meta content per the standing exclusion.</em></p>
+<p><em>Companion notebook: <code>timeouts_retries_breakers.ipynb</code> — latency percentiles and false-timeout rates, four-way retry comparison, amplification arithmetic, breaker outage math, deadline budget and series availability, all exec-tested.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/timeouts_retries_breakers.ipynb">timeouts_retries_breakers.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
