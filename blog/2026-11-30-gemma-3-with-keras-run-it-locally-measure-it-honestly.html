@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gemma 3 with Keras: Run It Locally, Measure It Honestly | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>Gemma 3 with Keras: Run It Locally, Measure It Honestly</h1>
+<div class="meta">2026-11-30 &middot; GDE #12 / JAX-Keras (Gemma 3 with Keras 3 — local run, memory + tokens/s)</div>
+<article class="post">
+<p>Gemma 3 is the model Google designed to run on <em>your</em> hardware: 1B, 4B, 12B, and 27B sizes, a 128K context window, and — the part nobody quotes — a sliding-window attention design that makes the KV cache nearly flat as context grows. Keras 3 is the way in: one <code>from_preset</code> call loads any size, and the same code runs on JAX, TensorFlow, or PyTorch. This is GDE post #12, and it answers the only question that matters before you download 54 GB of weights: <strong>what fits on my machine, and how fast will it go?</strong></p>
+<p>The numbers below are measured arithmetic, not quoted: every figure comes from the companion notebook, computed from Gemma 3's published config and cross-checked against an independent memory figure (27B KV cache at 128K: 11.2 GB computed here vs 11.4 GB reported). The headline: <strong>4B in bf16 needs 9.4 GB total at 32K context — it fits a 12 GB card — and 27B in 4-bit needs 16.7 GB, so it fits a 24 GB card.</strong> The 27B in full bf16 needs 57.5 GB and does not fit any single consumer GPU. That split is the whole post.</p>
+<h2>The ELI5 version</h2>
+<p>Running a model locally is three numbers added together: the <strong>weights</strong> (the model itself, fixed size), the <strong>KV cache</strong> (the model's working memory for the conversation, grows with context length), and a little overhead. Weights dominate. A 4B model in bf16 is 8.6 GB — 4.3 billion parameters times 2 bytes each — and that number does not change no matter how long you chat. The KV cache starts at zero and grows one entry per token per layer, which is why long conversations eventually run out of memory even when the weights fit comfortably.</p>
+<p>Keras 3 is the loading dock. <code>keras_hub.models.Gemma3CausalLM.from_preset("gemma3_instruct_1b")</code> downloads the weights, builds the model, and hands you a <code>generate()</code> method — three lines from zero to a working chatbot. The preset names are the sizes: <code>gemma3_1b</code>, <code>gemma3_4b_text</code>, <code>gemma3_instruct_4b_text</code>, plus a 270M model for phones and a 300M embedding model. And Keras 3 has one more trick: <code>keras.config.set_backend("jax")</code> switches the compute engine under the same model code, so the notebook from yesterday's JAX post and today's Gemma post are the same stack.</p>
+<p>Quantization is the lever that moves models down a tier. bf16 is 2 bytes per parameter; int8 is 1 byte; 4-bit is half a byte. A 27B model goes from 54.4 GB to 13.6 GB, which is the difference between "needs an H100" and "fits a 4090." Google publishes QAT (quantization-aware trained) builds of Gemma 3, trained so they lose less accuracy at 4-bit than a model quantized after the fact — if you run 4-bit, use the QAT build.</p>
+<h2>The weight ladder: size times precision</h2>
+<p><img alt="Gemma 3 weight memory by size and precision: 1B is 2.0 GB in bf16 and 0.5 GB in 4-bit; 4B is 8.6 GB and 2.1 GB; 12B is 24.4 GB and 6.1 GB; 27B is 54.4 GB and 13.6 GB." src="assets/gemma3_weights.png" /></p>
+<p>The ladder is linear — double the parameters, double the bytes — so the decision is which rung your hardware reaches. A 12 GB card holds 4B in bf16 with room to spare, or 12B in 4-bit. A 24 GB card holds 12B in bf16, or 27B in 4-bit. Nothing consumer-grade holds 27B in bf16: 54.4 GB of weights alone, before a single token of cache.</p>
+<p>The 270M model deserves a mention because it is the one that runs <em>anywhere</em>: 0.54 GB in bf16, designed for task-specific fine-tuning on a phone or a Raspberry Pi. It is the same architecture, the same Keras preset pattern (<code>gemma3_270m</code>), and the right answer when the task is narrow — classification, extraction, a single skill — rather than open-ended chat.</p>
+<h2>The KV cache trick: 5 local layers, 1 global layer</h2>
+<p>Here is the number that changes the fit math. Gemma 3 uses interleaved sliding-window attention: five layers look back only 1,024 tokens, and every sixth layer attends to the full context. At 128K context, 52 of the 27B model's 62 layers stop growing after 1,024 tokens — only 10 layers pay the full-context price.</p>
+<p><img alt="KV cache in bf16 against context length: 27B with the sliding window reaches 11.2 GB at 128K, versus 66.6 GB for dense attention; 4B reaches 2.8 GB at 128K." src="assets/gemma3_kv_cache.png" /></p>
+<p>The arithmetic: each token costs 2 (K+V) × 16 KV heads × 128 head-dim × 2 bytes = 8,192 bytes per layer for 27B. Ten global layers at 128K is 10.7 GB; the 52 local layers cap out at 0.44 GB. Total 11.2 GB — and the independent figure is 11.4 GB, a 2% cross-check that the config math is right. Without the sliding window it would be 66.6 GB, a 6x penalty. For 4B the same math gives 2.8 GB at 128K, which is why the 4B model barely notices long conversations: weights 8.6 GB, cache 2.8 GB, total 11.4 GB at maximum context.</p>
+<p>This is the design lesson worth carrying into the TPU post on Dec 2: <strong>the cache is a choice, not a law.</strong> Gemma 3 trades a little long-range recall in 5 of 6 layers for a cache that grows 6x slower. When you size a deployment, the cache curve matters as much as the weight size — and most models publish only the weights.</p>
+<h2>How fast: decode is memory-bound</h2>
+<p>Text generation is a memory problem, not a compute problem. Each generated token reads the entire weight matrix once, so tokens per second is roughly memory bandwidth divided by weight bytes. The notebook computes that roofline — an upper bound, not a promise — for four machines:</p>
+<p><img alt="Roofline decode speed by hardware: 4B bf16 runs ~5 tokens/s on a laptop CPU, ~14 on an Apple M4, ~117 on an RTX 4090, ~225 on an A100; 27B 4-bit runs ~3, ~9, ~74, and ~142 tokens/s." src="assets/gemma3_roofline.png" /></p>
+<p>Two reads. First, the 4B model on an RTX 4090 roofs at ~117 tokens/s — faster than anyone reads, which is why 4B feels instant on a gaming GPU. Second, the 27B in 4-bit roofs at ~74 tokens/s on the same card: still faster than reading speed, which is the honest answer to "can my laptop run a 27B model" — yes, quantized, at usable speed, <em>if</em> it fits in VRAM. On a laptop CPU the same 4B roofs at ~5 tokens/s: usable for a demo, painful for a conversation. The roofline is an upper bound — real speed is lower once attention, kernels, and overhead are counted — so treat these as the ceiling and measure your own with the <code>generate()</code> timing code in the notebook.</p>
+<h2>What fits where</h2>
+<p><img alt="Total memory (weights plus KV cache at 32K context) per model and precision, against 12, 16, 24, 40, and 80 GB device lines: 1B bf16 2.3 GB, 4B bf16 9.4 GB, 12B bf16 26.9 GB, 27B bf16 57.5 GB; 4-bit totals 0.8, 2.9, 8.6, and 16.7 GB." src="assets/gemma3_fit.png" /></p>
+<p>The fit table, weights plus KV cache at 32K context:</p>
+<ul>
+<li><strong>1B bf16, 2.3 GB total</strong> — fits anything, including a 4 GB card and a Raspberry Pi 5 (which runs it at 12–19 tokens/s in 4-bit, per independent measurements).</li>
+<li><strong>4B bf16, 9.4 GB total</strong> — fits a 12 GB card with headroom. This is the sweet spot for local development.</li>
+<li><strong>12B bf16, 26.9 GB total</strong> — needs a 32 GB card or a 40 GB datacenter GPU; in 4-bit (8.6 GB) it fits a 12 GB card.</li>
+<li><strong>27B bf16, 57.5 GB total</strong> — needs an 80 GB H100 or two 40 GB cards; in 4-bit (16.7 GB) it fits a 24 GB card.</li>
+</ul>
+<p>The pattern to remember: <strong>quantization moves a model down one hardware tier, and the sliding-window cache means context length almost never changes the tier.</strong> Pick the size by quality, pick the precision by your GPU, and the cache takes care of itself.</p>
+<h2>The code: three lines to a chatbot</h2>
+<pre><code class="language-python">import keras
+import keras_hub
+
+keras.config.set_backend(&quot;jax&quot;)  # or &quot;tensorflow&quot; / &quot;torch&quot;
+lm = keras_hub.models.Gemma3CausalLM.from_preset(&quot;gemma3_instruct_1b&quot;)
+print(lm.generate(&quot;Explain gravity in one sentence.&quot;, max_length=64))
+</code></pre>
+<p>Three things to know before you run it. First, Gemma weights need a one-time Kaggle authentication — <code>from_preset</code> downloads from Kaggle Models, ~2 GB for 1B, ~54 GB for 27B in bf16. Second, the backend line is optional but worth setting deliberately: JAX is the fastest path on TPU and the backend the rest of this lane assumes. Third, <code>generate()</code> takes <code>max_length</code>, <code>temperature</code>, and <code>top_p</code> — and the notebook's timing loop (time a <code>generate()</code> call, divide tokens by seconds) is how you replace the roofline estimate above with your real number.</p>
+<h2>When Keras loses</h2>
+<p>Two situations. First, throughput serving: Keras loads one model and generates one sequence at a time, which is perfect for local development and hopeless for a production endpoint — that is what vLLM (Lane A) is for. Second, the biggest models: Keras will happily try to load 27B bf16 on a 24 GB card and fail with an out-of-memory error, where a serving engine would have told you the fit math first. Keras is the lab; vLLM is the factory. Use each where it wins.</p>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>4B bf16 fits a 12 GB card (9.4 GB total at 32K); 27B 4-bit fits a 24 GB card (16.7 GB).</strong> 27B bf16 needs 57.5 GB — an 80 GB GPU or two cards.</li>
+<li><strong>The KV cache is nearly flat.</strong> Gemma 3's 5:1 sliding window holds 27B cache to 11.2 GB at 128K, versus 66.6 GB for dense attention — a 6x saving, cross-checked against the independent 11.4 GB figure.</li>
+<li><strong>Decode speed is bandwidth divided by weights.</strong> Roofline: 4B bf16 ~117 tokens/s on an RTX 4090, ~14 on an Apple M4, ~5 on a laptop CPU. Measure your own with the notebook's timing loop.</li>
+<li><strong>Keras 3 is three lines to a chatbot</strong>, one backend switch (<code>jax</code> / <code>tensorflow</code> / <code>torch</code>), and presets for every size from 270M to 27B. Use QAT builds at 4-bit.</li>
+<li><strong>Keras is the lab, vLLM is the factory.</strong> Local runs and fine-tuning here; batched serving in Lane A.</li>
+</ul>
+<p><em>Honesty note: weight and KV-cache figures are computed in the notebook from Gemma 3's published config (layers, KV heads, head dim, 5:1 sliding window of 1,024 tokens) and cross-checked against the independent 27B KV figure of ~11.4 GB at 128K (computed 11.2 GB). Roofline tokens/s is a memory-bandwidth upper bound, not a measured benchmark — real speed is lower. Raspberry Pi 12–19 tokens/s is an independent measurement, not this notebook's. Gemma 3 sizes are the published 1B/4B/12B/27B (plus 270M); parameter counts are the published totals. No Meta content per the standing exclusion.</em></p>
+<p><em>Companion notebook: <code>gemma3_keras_local.ipynb</code> — weight-memory ladder, sliding-window KV-cache arithmetic with the 11.4 GB cross-check, fit table, roofline decode model, and the real Keras <code>from_preset</code> + <code>generate</code> code, all exec-tested.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/gemma3_keras_local.ipynb">gemma3_keras_local.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

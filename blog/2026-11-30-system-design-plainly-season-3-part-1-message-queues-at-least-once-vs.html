@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 3, Part 1: Message Queues: At-Least-Once vs Exactly-Once | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 3, Part 1: Message Queues: At-Least-Once vs Exactly-Once</h1>
+<div class="meta">2026-11-30 &middot; System design (Season 3, Part 1 — message-queue delivery semantics)</div>
+<article class="post">
+<p>Season 3 opens where Season 1 left off. Part 4 of Season 1 introduced message queues — the async decoupling that lets a service answer in 2 ms instead of 200. This part is the question every queue eventually forces on you: <strong>when a message is sent, how many times does it actually get processed?</strong> The answers have names — at-most-once, at-least-once, exactly-once — and the season's benchmark hook is the price of each: at a 1% crash rate, at-least-once duplicates ~1,000 messages per 100,000, and at $50 an order that is $50,000 a day of double charges unless something downstream catches them.</p>
+<p>The numbers below come from the companion notebook's seeded simulation (seed 42, 100,000 messages): duplicates and losses scale linearly with the crash rate, a 5-minute dedup window lets 1 retry in 22,000 escape, and the outbox pattern is the only construction here that reaches zero inconsistency — 101 inconsistent orders without it, 0 with it.</p>
+<h2>The ELI5 version</h2>
+<p>A message queue is a post office for services. The producer drops a letter in the box; the broker holds it; the consumer picks it up and does the work. The problem is the crash in the middle: the producer sends the letter, the broker receives it, and then the producer crashes <em>before it hears the confirmation</em>. Did the letter arrive? The producer cannot know — so it has to choose a policy, and every policy is a trade.</p>
+<p><strong>At-most-once</strong> means the producer sends once and never retries: if the letter was lost, it is gone forever. Fast, simple, and wrong for anything that matters — a lost payment confirmation is a customer who paid and got nothing.</p>
+<p><strong>At-least-once</strong> means the producer retries until it gets a confirmation: the letter always arrives, but sometimes twice. The consumer has to handle the duplicate — charge the card once, not twice — which is where idempotency comes in.</p>
+<p><strong>Exactly-once</strong> means the letter arrives once and is processed once, even across crashes. It is real inside a single system (Kafka can do it, end to end, within Kafka), and it is a polite fiction the moment the work leaves that system — the consumer that charges a credit card cannot un-charge it if it crashes halfway through. The honest version of exactly-once is <strong>at-least-once delivery plus an idempotent consumer</strong>: duplicates may arrive, but they produce no visible effect.</p>
+<h2>The math: duplicates scale with the crash rate</h2>
+<p>The simulation sends 100,000 messages with a crash after the send but before the acknowledgment, at crash rates from 0.1% to 5%. Under at-least-once, every crash becomes exactly one duplicate on retry — the count is linear in the crash rate, which is why the failure mode is so predictable and so easy to underestimate.</p>
+<p><img alt="Expected duplicates per 100,000 messages against crash rate: at-least-once goes from 104 duplicates at 0.1% to 5,064 at 5%, while an idempotent consumer shows zero visible duplicates at every rate." src="assets/mq_dup_math.png" /></p>
+<p>At 0.1% — a healthy system — that is 104 duplicates per 100,000 messages: background noise, easy to dismiss. At 1%, it is 998. At 5%, during a bad deploy or a flapping network, it is 5,064 — one message in twenty processed twice. The same count is the loss under at-most-once: 998 messages per 100,000 simply never arrive. The two policies are mirror images, and the mirror is the crash: <strong>at-most-once loses what at-least-once duplicates</strong>, and the rate is the same number.</p>
+<p>The money version: 100,000 orders a day at $50 each, a 1% crash rate, no idempotency. That is ~1,000 double charges a day, $50,000 a day of duplicate exposure, and every one of them looks like a successful order on the dashboard. This is why payment systems were the first to standardize idempotency keys — Stripe retains them for 24 hours, and the pattern is now an IETF draft (draft-ietf-httpapi-idempotency-key-header-07, October 2025).</p>
+<h2>Idempotency keys and the dedup window</h2>
+<p>An idempotency key is a promise attached to the work: <em>this request is order #48291, and if you see it again, return the first answer instead of doing it again.</em> The consumer keeps a table of keys it has already processed, and a duplicate is a lookup, not a second charge. Three rules make it work: the key must be generated by the <em>caller</em> (a retry reuses the same key; a new request gets a new one), the stored result must include the response (so the retry returns the same answer, not just a shrug), and the key must live longer than the longest possible retry.</p>
+<p>That last rule is where dedup windows bite. SQS FIFO deduplicates within a 5-minute window; Stripe keeps keys for 24 hours. If a retry arrives after the window closes, the key is gone and the duplicate sails through. The notebook models retry delay as exponential with a 30-second mean: a 60-second window lets 13.5% of retries escape, a 5-minute window lets 1 in 22,000 through, and a 24-hour window is effectively zero.</p>
+<p><img alt="Probability a retry arrives after the dedup window closes, against window length: 13.5% at 60 seconds, 1 in 22,000 at 5 minutes (SQS FIFO), effectively zero at 24 hours (Stripe)." src="assets/mq_dedup_window.png" /></p>
+<p>The window is a trade, not a detail: a short window is cheap storage and a small escape hatch; a long window is a bigger table and a smaller hatch. Pick the window from your retry policy, not from the default — if your client retries for an hour, a 5-minute window is a hole, not a guarantee.</p>
+<h2>Exactly-once, honestly: Kafka's three mechanisms</h2>
+<p>Kafka is the system that gets closest to true exactly-once, and it does it in three layers, each extending the guarantee one step further:</p>
+<ol>
+<li><strong>The idempotent producer</strong> (default since Kafka 3.0): every producer gets an ID, every message gets a sequence number per partition, and the broker drops a retried duplicate. Cost: negligible. Limit: it only covers one producer session — restart the producer and the sequence resets.</li>
+<li><strong>The transactional producer</strong>: a <code>transactional.id</code> that survives restarts, a transaction coordinator, and commit/abort markers on every partition. The producer can write to multiple partitions and commit its consumer offsets in the same atomic transaction — the consume-transform-produce pattern. This is real exactly-once, but only within Kafka.</li>
+<li><strong>Exactly-once in Kafka Streams</strong> (<code>processing.guarantee=exactly_once_v2</code>): the same machinery, packaged for stream processing.</li>
+</ol>
+<p>The cost is real and measurable. An independent 2026 benchmark (3 brokers, replication factor 3, 1 KB messages) put transactions at 850K → 600K messages/s — a 29% throughput drop — and p99 latency at 15 → 45 ms, a 3x increase. Confluent's original 2017 figures were kinder: ~3% throughput cost versus ordered at-least-once, ~20% versus acks=1. Kafka Streams shows the shape of the trade clearly: 15–30% overhead at a 100 ms commit interval, dropping to near zero at a 30-second interval. The knob is the commit interval — overhead is per-commit, so longer intervals amortize it, at the price of longer replays on recovery.</p>
+<p><img alt="Kafka exactly-once cost from the 2026 benchmark: producer throughput 850K to 600K messages/s, a 29% drop; p99 latency 15 to 45 ms, a 3x increase." src="assets/mq_tx_cost.png" /></p>
+<p>And the boundary matters more than the benchmark. Kafka's own docs say transactions give exactly-once delivery when reading, processing, and writing Kafka topics, and that exactly-once for other destination systems "generally requires cooperation with such systems." The moment your consumer calls a payment gateway, sends an SMS, or writes to a database outside the Kafka transaction, the guarantee ends at the topic boundary. Kleppmann's one-line summary of the field is the honest version: <strong>exactly-once means retry plus idempotence or deduplication.</strong> Everything else is scope.</p>
+<h2>The outbox pattern: exactly-once effects without exactly-once delivery</h2>
+<p>The most common place exactly-once dies is the dual-write: the service writes a row to its database, then publishes an event to the queue, and crashes between the two. The row exists; the event never happened. Downstream services never learn about the order, the inventory never decrements, and nothing in the logs says anything failed — because from each system's point of view, nothing did.</p>
+<p>The outbox pattern fixes it with one atomic transaction: the service writes the business row <em>and</em> an outbox row in the same database transaction, and a separate relayer reads the outbox and publishes to the queue, retrying until it succeeds. The crash can happen anywhere — before the transaction, after it, mid-publish — and the outcome is the same: the event is published exactly once <em>in effect</em>, because the outbox row survives any crash and the relayer retries until the broker confirms.</p>
+<p><img alt="Dual-write versus outbox: a crash between the database write and the publish leaves the event lost; the outbox writes both rows in one transaction and a relayer publishes until confirmed." src="assets/mq_outbox.png" /></p>
+<p>The simulation makes the difference concrete: 10,000 orders, a 1% crash between the database write and the publish. Dual-write leaves 101 orders with a committed row and no event — invisible to every downstream system. The outbox leaves 0. The relayer's retries can still duplicate the <em>publish</em>, so the consumer still needs an idempotency key — the outbox guarantees the event exists, the key guarantees it is processed once. The two patterns are a pair, not alternatives.</p>
+<h2>Why it breaks: the failure modes, ranked</h2>
+<ul>
+<li><strong>The retry without a key.</strong> A retried payment, a retried order, a retried side effect — the duplicate that looked like a success on every dashboard. The fix is an idempotency key on every non-idempotent operation, generated by the caller.</li>
+<li><strong>The dedup window shorter than the retry horizon.</strong> A client that retries for an hour against a 5-minute window will eventually duplicate, and the duplicate will arrive on the quietest day, months after the window was chosen.</li>
+<li><strong>The dual-write.</strong> Two systems, one crash between them, and an inconsistency that no retry can repair because the first write already committed. The outbox is the fix, and it is a one-table change.</li>
+<li><strong>Exactly-once claimed past its boundary.</strong> A pipeline that is exactly-once inside Kafka and at-least-once the moment it calls an external API — and the team that believed the label until the duplicate charge.</li>
+<li><strong>Ordering assumed, not enforced.</strong> At-least-once with retries reorders: the retry of message 5 can arrive after message 6. If order matters, the consumer needs a sequence number per key, or a single partition per key — the ordering problem from Season 1, Part 4, wearing a new coat.</li>
+</ul>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>At-most-once loses what at-least-once duplicates, at the same rate.</strong> 1% crash rate on 100K messages: 998 lost or 998 duplicated. Pick the failure you can afford, then engineer away the other one.</li>
+<li><strong>Exactly-once is at-least-once plus an idempotent consumer.</strong> Kafka's transactions are real, but they end at the topic boundary — the moment work leaves Kafka, the key is the guarantee.</li>
+<li><strong>The dedup window must outlive the retry horizon.</strong> 5 minutes lets 1 retry in 22,000 escape; 24 hours is effectively zero. Size the window from your retry policy, not the default.</li>
+<li><strong>Transactions cost 29% of throughput and 3x p99 latency in the 2026 benchmark</strong> — or ~3% in Confluent's figures against ordered at-least-once. The knob is the commit interval: 15–30% overhead at 100 ms in Kafka Streams, near zero at 30 s.</li>
+<li><strong>The outbox is the one-table fix for dual-writes.</strong> 101 inconsistent orders per 10,000 became 0 in the simulation — and the consumer still needs its idempotency key, because the relayer can duplicate the publish.</li>
+</ul>
+<p><em>Follow for Season 3, Part 2 — stream processing: windows, watermarks &amp; late data — on <a href="https://dev.to/danielsamfdo">dev.to/danielsamfdo</a>.</em></p>
+<p><em>Honesty note: duplicate/loss counts, dedup-window escape probabilities, and the outbox comparison are this notebook's seeded simulation (seed 42, N=100,000 messages / 10,000 orders, crash rates 0.1–5%, retry delay exponential with a 30 s mean) — toy-model measurements, not production telemetry. Kafka transaction costs are cited: the 2026 independent benchmark (850K→600K msgs/s, p99 15→45 ms, 3 brokers, RF=3, 1 KB msgs) and Confluent's 2017 figures (3% vs ordered at-least-once, 20% vs acks=1; Streams 15–30% at 100 ms commit, ~0 at 30 s). SQS FIFO's 5-minute dedup window and Stripe's 24-hour key retention are vendor-documented; the IETF idempotency-key draft is draft-07 (October 2025, not yet an RFC). No Meta content per the standing exclusion.</em></p>
+<p><em>Companion notebook: <code>delivery_semantics.ipynb</code> — duplicate/loss scaling, dedup-window escape math, outbox vs dual-write simulation, Kafka transaction cost table, all exec-tested.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/delivery_semantics.ipynb">delivery_semantics.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
