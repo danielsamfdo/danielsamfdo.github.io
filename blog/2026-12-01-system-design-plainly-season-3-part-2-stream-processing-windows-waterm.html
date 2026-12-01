@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 3, Part 2: Stream Processing: Windows, Watermarks & Late Data | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 3, Part 2: Stream Processing: Windows, Watermarks & Late Data</h1>
+<div class="meta">2026-12-01 &middot; System design (Season 3, Part 2 — stream processing: windows, watermarks & late data)</div>
+<article class="post">
+<p>Part 1 settled the delivery question: a message arrives at-least-once, and idempotency does the rest. This part is the question that comes the moment you <em>aggregate</em> a stream: <strong>when is a 5-minute window finished?</strong> The data does not arrive in order — a phone goes into a tunnel and buffers ninety seconds of events, a partition stalls, a clock skews — so the window that closed at 10:05 is missing the event stamped 10:04:30 that shows up at 10:07. The season's benchmark hook is the price of that decision: in the companion notebook's seeded simulation (seed 42, 100,000 events over one hour, 1.9% stragglers delayed 60–600 s), a 10-second watermark bound drops 2.05% of events, and the first result undercounts revenue by 2.2% — $101,785 missing from $4,577,683 — in <em>every</em> window.</p>
+<p>The numbers below come from that simulation: late fractions at six watermark bounds, allowed-lateness rescue rates, first-fire vs. true revenue per window, and session counts at three gap sizes.</p>
+<h2>The ELI5 version</h2>
+<p>A stream is a river of events, each stamped with the time it <em>happened</em>. A window is a bucket you hold under the river for a fixed stretch — say, 10:00 to 10:05 — and then you count what landed in it. The problem is the bucket has no lid: events stamped 10:04 keep arriving after 10:05, because the network, not the clock, decides when they show up.</p>
+<p>So streaming systems cut the river with <strong>three kinds of windows</strong>, and then decide when each bucket is done:</p>
+<p><strong>Tumbling windows</strong> are fixed, non-overlapping buckets: 10:00–10:05, 10:05–10:10, one event in exactly one bucket. The default for "revenue per 5 minutes."</p>
+<p><strong>Sliding windows</strong> overlap: a 5-minute window that slides every minute gives you a fresh 5-minute total every 60 seconds. Same aggregation, 5x the window-state writes — every event lands in 5 windows instead of 1.</p>
+<p><strong>Session windows</strong> have no fixed size at all: a new window starts when activity resumes after a quiet gap. The gap <em>is</em> the definition — pick 5 minutes and one user's evening is 4 sessions; pick 15 minutes and it is 1.</p>
+<p><img alt="Three ways to cut a stream into windows: tumbling buckets that never overlap, sliding windows that overlap on a 1-minute slide, and session windows that start after a quiet gap." src="assets/stream_window_types.png" /></p>
+<h2>Event time vs. processing time: the only distinction that matters</h2>
+<p>Every event carries two clocks. <strong>Event time</strong> is when the thing happened, stamped into the event itself. <strong>Processing time</strong> is when your system saw it. The gap between them is skew, and late data is just skew that exceeds your tolerance.</p>
+<p>Window on processing time and your results depend on how fast your cluster ran that day — replay the same input and you get different windows. Window on event time and the results are reproducible: the same input always produces the same windows, no matter how slow the ingestion was. The rule, almost without exception: <strong>window and aggregate on event time.</strong> Processing-time windows are fine for operational metrics ("events ingested per second"), but the moment a business cares about "revenue in the 10:00 hour," you need event time — and the moment you need event time, you need a way to decide when a window is done.</p>
+<h2>Watermarks: a promise about the past</h2>
+<p>A <strong>watermark</strong> is the streaming system's estimate of event-time progress. A watermark of <code>T</code> is an assertion: <em>"I believe I have seen all events with timestamp ≤ T; anything older that shows up now is late."</em> It is a promise, not a fact — and like all promises about distributed systems, it is sometimes broken. That is the point: the watermark is the policy knob that decides where you draw the line between "on time" and "late."</p>
+<p>The most common strategy is <strong>bounded out-of-orderness</strong>: assume events can be at most <code>N</code> seconds out of order, and set the watermark to <code>max event time seen − N</code>. In Flink:</p>
+<pre><code>WatermarkStrategy
+    .&lt;Event&gt;forBoundedOutOfOrderness(Duration.ofSeconds(10))
+    .withTimestampAssigner((event, ts) -&gt; event.getOccurredAtMillis())
+    // critical for partitioned sources: don't let a quiet partition
+    // stall the global watermark forever
+    .withIdleness(Duration.ofMinutes(1));
+</code></pre>
+<p>An operator with several inputs takes the <strong>minimum</strong> of their watermarks — one slow Kafka partition holds the whole watermark back — which is why <code>withIdleness</code> exists: a silent partition must not freeze every window downstream.</p>
+<p><img alt="One 5-minute window seen through the watermark: the window fires when the watermark passes 10:05, and the event stamped 10:04:30 that arrives after that is late and dropped." src="assets/stream_watermark_timeline.png" /></p>
+<h2>The bound is a latency-vs-completeness dial</h2>
+<p>The choice of <code>N</code> is a direct trade: a bigger bound waits longer before emitting results (more latency) and drops fewer late events (more completeness). The simulation measures it. With 100,000 events, a 5-minute window, median arrival delay 5.7 s but a p99 of 329.6 s (the stragglers), the late fraction falls steeply at first, then flattens — because the tail is not normal lateness, it is a different population:</p>
+<p><img alt="Events dropped as late against the watermark bound: 3.64% at 0 s, 2.05% at 10 s, 1.29% at 60 s, 0.47% at 300 s — the curve flattens because the tail is stragglers, not jitter." src="assets/stream_late_curve.png" /></p>
+<p>At a 0-second bound, 3.64% of events are late. At 10 seconds — the value most tutorials start with — 2.05%. At 60 seconds, 1.29%. At 300 seconds, 0.47%. Notice what the curve says: going from 10 s to 300 s buys you 30x the latency for a 4x reduction in drops. The last half-percent is stragglers with 60–600 s of extra delay, and no reasonable bound catches them — you would have to hold every window for ten minutes to get them all, which is not a streaming system anymore, it is a batch job with extra steps.</p>
+<p>Choose the bound from data, not from a tutorial: measure how late events actually arrive, per source, and pick a bound that covers the bulk of them. The shape of your delay distribution is the answer; the default is a guess.</p>
+<h2>The money version: first results lie by a fixed percentage</h2>
+<p>The revenue version makes the cost concrete. Each event in the simulation is an order worth ~$50 (lognormal). At a 10-second bound with no allowed lateness, the first result for each 5-minute window undercounts the true revenue by 2.0–2.5% — every window, not just the bad ones. Across the hour, the first-fire total is $4,475,898 against a true $4,577,683: <strong>$101,785 missing, 2.22%</strong>, silently, on a dashboard that shows no error. The first result is not wrong in a way anyone notices — it is wrong by the exact percentage of events that were late, which is why it is dangerous: it is stable, plausible, and short by the same amount every day, until someone reconciles against the batch numbers and finds the gap has been there for months.</p>
+<h2>Allowed lateness: rescue the stragglers, pay in corrections</h2>
+<p>Whatever the bound, some events arrive after the watermark passes their window. Flink offers three ways to handle them, and they combine:</p>
+<ol>
+<li><strong>Drop them</strong> — the default for windows. Fine when a small loss doesn't matter, such as dashboards.</li>
+<li><strong>Allowed lateness</strong>: keep the window's state for a while after it fires, and emit an updated result when a straggler arrives. Downstream must accept updates — an upsert sink keyed by window, or a consumer that handles corrections. Allowed lateness applies only to event-time windows; the default is <code>0</code>.</li>
+<li><strong>A side output</strong>: route anything later still to a separate stream, to be stored, counted, or reconciled in batch (<code>sideOutputLateData</code>). The too-late events don't vanish; they go somewhere you can audit.</li>
+</ol>
+<p>The simulation, at a 10-second bound: a 60-second allowed lateness rescues 798 of the 2,049 late events (drops fall to 1,251) and emits 798 corrected results. A 300-second lateness rescues 1,611 (drops fall to 438). A 600-second lateness rescues all 2,049 — zero drops — and emits 2,049 re-fires, one per straggler.</p>
+<p><img alt="Allowed lateness at a 10-second watermark bound: drops fall from 2,049 to 0 as lateness grows to 600 s, while window re-fires rise from 0 to 2,049 — every rescued event is a corrected result downstream must handle." src="assets/stream_lateness_tradeoff.png" /></p>
+<p>That is the real price of allowed lateness: not state (though windows live longer, so state grows with it), but <strong>multiplicity</strong>. The same window emits several results, and every consumer downstream must treat them as updates. An append-only sink that sums every result it receives will double-count every correction — the fix for late data becomes a bug in the dashboard. The reconciliation pattern from the late-data literature is the honest end state: stream the fast-but-approximate result, then reconcile it against a batch recompute (or an Iceberg table fed by the side output) and let the slow-but-correct number win.</p>
+<h2>Why it breaks: the failure modes, ranked</h2>
+<ul>
+<li><strong>The bound chosen from a tutorial, not from the delay distribution.</strong> A 10-second bound on a source whose p99 delay is 330 seconds drops 2% of events forever, and the dashboard never flags it — the loss is silent by design.</li>
+<li><strong>The idle partition that freezes the watermark.</strong> One quiet Kafka partition holds the minimum watermark back, no window fires, and the whole pipeline looks stalled. <code>withIdleness</code> is a one-line fix that most pipelines learn about in production.</li>
+<li><strong>Allowed lateness into an append-only sink.</strong> The window re-fires with a corrected total; the sink adds it to the first total; revenue is now overstated by the correction. The lateness fix and the sink contract have to be designed together.</li>
+<li><strong>Session gaps picked by feel.</strong> A 60-second gap splits one user's evening into 7 sessions; a 900-second gap merges it into 1. The gap is not a tuning parameter — it is the definition of a session, and it changes the answer by 7x.</li>
+<li><strong>Sliding windows priced as if they were free.</strong> A 5-minute window on a 1-minute slide is 5x the window-state writes of the tumbling equivalent. Freshness has a state bill, and it arrives as checkpoint size and recovery time.</li>
+<li><strong>Processing-time windows for business numbers.</strong> The results change with cluster speed, replays disagree with production, and nobody can explain why Tuesday's revenue differs from the rerun of Tuesday's revenue.</li>
+</ul>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>A watermark is a promise about the past, not a fact.</strong> <code>max event time seen − N</code> is the policy knob; <code>N</code> trades latency for completeness, and the shape of your delay distribution — not a tutorial default — picks it.</li>
+<li><strong>The late fraction falls steeply, then flattens.</strong> 3.64% at a 0 s bound, 2.05% at 10 s, 0.47% at 300 s. The tail is stragglers (60–600 s), and no reasonable bound catches them.</li>
+<li><strong>First results undercount by the late rate, silently.</strong> At a 10 s bound: $101,785 missing from $4,577,683 (2.22%), every window 2.0–2.5% short. Reconcile against batch, or the gap lives for months.</li>
+<li><strong>Allowed lateness trades drops for corrections.</strong> 600 s of lateness rescues all 2,049 late events and emits 2,049 re-fires — downstream must upsert, not append.</li>
+<li><strong>The session gap is the definition.</strong> 60 s → 7 sessions, 300 s → 4, 900 s → 1, from the same 66 events. And a 1-minute slide on a 5-minute window costs 5x the state of tumbling.</li>
+</ul>
+<p><em>Follow for Season 3, Part 3 — event sourcing &amp; CQRS — on <a href="https://dev.to/danielsamfdo">dev.to/danielsamfdo</a>.</em></p>
+<p><em>Honesty note: late fractions, allowed-lateness rescue rates, revenue undercounts, and session counts are this notebook's seeded simulation (seed 42, N=100,000 events over 1 hour, 5-minute tumbling windows, arrival delay exponential with an 8 s mean, 1.9% stragglers with 60–600 s extra delay, order values lognormal ~$50) — toy-model measurements, not production telemetry. Flink semantics (bounded out-of-orderness, <code>withIdleness</code>, minimum-of-inputs watermarks, allowed lateness, side outputs) are from Flink's documented behavior as of the 2026 write-ups cited in the research; Kafka Streams and Spark Structured Streaming share the concepts with different defaults. No Meta content per the standing exclusion.</em></p>
+<p><em>Companion notebook: <code>stream_windows_watermarks.ipynb</code> — delay distribution, late fraction vs. bound, allowed-lateness trade-off, first-fire vs. true revenue, session-gap sensitivity, sliding-vs-tumbling state cost, all exec-tested.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/stream_windows_watermarks.ipynb">stream_windows_watermarks.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
