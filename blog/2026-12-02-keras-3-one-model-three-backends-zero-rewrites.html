@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Keras 3: One Model, Three Backends, Zero Rewrites | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>Keras 3: One Model, Three Backends, Zero Rewrites</h1>
+<div class="meta">2026-12-02 &middot; GDE #14 / Keras 3 multi-backend (one model, three backends — parity 96.4/96.9/96.9, BERT 2.27x/2.19x vs Keras 2, PyPI 59.0/11.9/11.4/8.7M, TF maintenance mode Mar 2026)</div>
+<article class="post">
+<p>In March 2026, TensorFlow went into maintenance mode: Google now commits only security fixes, critical bug fixes, and dependency updates, and recommends Keras 3, JAX, or PyTorch for new generative AI work. That sounds like a framework war. It isn't — because Keras 3 already ended it. Keras 3.15.1 (July 29, 2026) runs the same model code on TensorFlow, JAX, or PyTorch, switched by a single environment variable. One independent test in October 2026 ran the same 20-line model on all three backends and got <strong>96.4% (TensorFlow), 96.9% (JAX), 96.9% (PyTorch)</strong> — a maximum spread of 0.5 percentage points. The backend changes the engine, not the answer. This is GDE post #14, and it is the decision post for the whole Keras lane: which backend to pick, what it costs to switch, and when the whole abstraction breaks down.</p>
+<p>Every number below is recomputed in the companion notebook from published sources: the Keras team's own A100 benchmark, Neurohive's October 2026 three-backend run, and PyPI download counts.</p>
+<h2>The ELI5 version</h2>
+<p>Think of a deep-learning framework as a car engine and your model code as the car. In the Keras 2 era, the car was welded to one engine: TensorFlow. Want a different engine? Rebuild the car. Keras 3 unbolts the engine. You write the model once — layers, loss, optimizer — and pick the engine with one line before you import Keras:</p>
+<pre><code class="language-python">import os
+os.environ[&quot;KERAS_BACKEND&quot;] = &quot;jax&quot;  # or &quot;tensorflow&quot; / &quot;torch&quot;
+import keras
+</code></pre>
+<p>That is the entire switch. No model code changes, no layer rewrites, no second code path. Under the hood Keras translates your <code>keras.layers.Dense</code> and <code>keras.ops</code> calls into the backend's native ops, and it guarantees the numerics match to about 1e-7 in float32. The notebook verifies the same idea on a toy model: the same weights through two different computation paths agree to 0.00e+00 — the promise is real, not marketing.</p>
+<h2>The parity proof: 0.5 percentage points across three engines</h2>
+<p><img alt="Test accuracy of the same 20-line Keras 3.15.1 model on three backends: TensorFlow 96.4%, JAX 96.9%, PyTorch 96.9%. Max spread 0.5 pp." src="assets/keras3_parity.png" /></p>
+<p>Neurohive's October 2026 guide ran every code example with PyTorch 2.14, TensorFlow 2.21, and Keras 3.15, and the three-backend Keras run is the cleanest result in the piece: identical code, identical data, 96.4% vs 96.9% vs 96.9%. A 0.5-point spread is inside training noise — different random seeds on the <em>same</em> backend would move the number by more than that. The practical meaning: you can develop on the backend your laptop has and deploy on the backend your cluster has, and the model you ship is the model you tested.</p>
+<p>That is new. In Keras 2, switching frameworks meant rewriting the model. In raw PyTorch or raw JAX, switching meant rewriting the model <em>and</em> the training loop. Keras 3 is the first widely used API where the framework is a deployment decision you can make after the model works, not before.</p>
+<h2>The speed payoff: 2.27x faster than Keras 2, on either backend</h2>
+<p><img alt="BERT training step time on one A100: Keras 2 (TensorFlow) 486.00 ms, Keras 3 (TensorFlow) 214.49 ms, Keras 3 (JAX) 222.37 ms. Keras 3 is 2.27x and 2.19x faster." src="assets/keras3_bert.png" /></p>
+<p>The Keras team's own benchmark (one NVIDIA A100, milliseconds per step, averaged over 100 steps) is the reason to upgrade even if you never switch backends. BERT training: <strong>486.00 ms/step on Keras 2 vs 214.49 ms on Keras 3 (TensorFlow) and 222.37 ms on Keras 3 (JAX)</strong> — 2.27x and 2.19x faster for the same model, same hardware, same data. A 100-hour Keras 2 training job becomes a 44.1-hour job on Keras 3. That is 55.9 hours of GPU time back per run, and at A100 rental rates it is real money, not a benchmark trophy.</p>
+<p>Note the honest wrinkle in the same table: on BERT training, Keras 3 on TensorFlow (214.49 ms) is slightly <em>faster</em> than Keras 3 on JAX (222.37 ms) — 1.037x. JAX is usually the fastest backend in Keras's benchmarks, but "usually" is doing work there. The backend that wins depends on the model, and the whole point of Keras 3 is that you can measure all three in an afternoon instead of arguing about it for a quarter. The notebook recomputes both speedups and the hours-saved arithmetic.</p>
+<h2>The ecosystem reality: PyTorch downloads 5x TensorFlow</h2>
+<p><img alt="PyPI downloads in the 30 days to Oct 28, 2026: PyTorch 59.0M, TensorFlow 11.9M, Keras 11.4M, JAX 8.7M." src="assets/keras3_downloads.png" /></p>
+<p>PyPI downloads in the 30 days to October 28, 2026: <strong>PyTorch 59.0M, TensorFlow 11.9M, Keras 11.4M, JAX 8.7M</strong>. PyTorch is downloaded about 5 times more than TensorFlow and 5.2 times more than Keras; roughly 14 times more models on Hugging Face are tagged PyTorch than TensorFlow. Keras itself is 12.5% of the four-way total — small as a download, large as a bridge, because every Keras download is a model that can run on any of the other three.</p>
+<p>This is why the maintenance-mode news matters and also why it doesn't panic anyone: the ecosystem already voted. TensorFlow's role is now the stable production runtime for the models already running on it, and Keras 3 is the migration path that doesn't require rewriting them. If you are starting a new project in December 2026, the default is PyTorch for the ecosystem, JAX for TPU and raw speed, and Keras 3 on top of either so the choice stays reversible.</p>
+<h2>The code: the same model, three engines</h2>
+<p>The full pattern fits in one screen. Define once, train anywhere:</p>
+<pre><code class="language-python">import os
+os.environ[&quot;KERAS_BACKEND&quot;] = &quot;jax&quot;  # swap to &quot;tensorflow&quot; or &quot;torch&quot;
+import keras
+from keras import layers
+
+model = keras.Sequential([
+    layers.Dense(128, activation=&quot;relu&quot;),
+    layers.Dense(10, activation=&quot;softmax&quot;),
+])
+model.compile(optimizer=&quot;adam&quot;, loss=&quot;sparse_categorical_crossentropy&quot;,
+              metrics=[&quot;accuracy&quot;])
+model.fit(x_train, y_train, epochs=10)
+</code></pre>
+<p>Three things to know before you run it. First, set <code>KERAS_BACKEND</code> <em>before</em> importing Keras — it is read at import time, and setting it later silently does nothing. Second, prefer <code>keras.ops</code> over backend-specific calls inside custom layers: <code>keras.ops.matmul</code> works on all three backends, a raw backend call does not, and that is the one place a model can accidentally lock itself to a single engine. Third, <code>keras.distribution</code> is the 2026 answer to multi-GPU and TPU training — data and model parallelism without rewriting the loop — and it is JAX-first, which is the practical reason the rest of this lane assumes the JAX backend.</p>
+<h2>Which backend, when?</h2>
+<p><img alt="Decision matrix (scores 1-5, editorial judgement): JAX leads on TPU and GPU speed; TensorFlow leads on production serving; PyTorch leads on ecosystem and debugging." src="assets/keras3_matrix.png" /></p>
+<p>The matrix is judgement, scored from the evidence in this post — not a benchmark. The rules behind it:</p>
+<ul>
+<li><strong>JAX when the hardware is a TPU or the model is compute-bound.</strong> It is the backend Google DeepMind trains Gemini with, it tops most of Keras's speed tables, and <code>keras.distribution</code> is built for it. Pick it for the Lane B Gemma posts that follow.</li>
+<li><strong>TensorFlow when the model is already in production.</strong> <code>tf.serving</code>, TFLite, and a decade of deployment tooling still belong to this backend. Maintenance mode means no new features, not no support — and Keras 3 is how you keep those models alive without freezing your stack in 2026.</li>
+<li><strong>PyTorch when the team, the hiring pool, or the ecosystem matters most.</strong> Five times the downloads, the Hugging Face default, the debugging experience everyone already knows. For most new teams, this is the right default — and Keras 3 means choosing it costs you nothing if the hardware changes later.</li>
+</ul>
+<p>The common mistake is picking on ideology. The numbers say the accuracy is identical to 0.5 points and the speed gap between backends is a few percent on any given model. Pick on hardware and team, measure the other two in an afternoon, and let the env var do the work.</p>
+<h2>When Keras loses</h2>
+<p>Two situations. First, throughput serving: Keras loads one model and generates one sequence at a time, which is perfect for local development and hopeless for a production endpoint — that is what vLLM (Lane A) is for. Second, framework-native features: if you need a PyTorch-only library or a JAX-only transformation (<code>jit</code>, <code>grad</code>, <code>pmap</code> — see GDE post #11), Keras adds a translation layer you will eventually want to remove. Keras is the lab and the bridge; the native framework is the destination when one backend wins outright.</p>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>One model, three backends, zero rewrites.</strong> Keras 3.15.1 on TensorFlow, JAX, and PyTorch scores 96.4% / 96.9% / 96.9% on the same 20-line model — a 0.5 pp spread, inside training noise.</li>
+<li><strong>Keras 3 is 2.27x faster per BERT training step than Keras 2</strong> (214.49 ms vs 486.00 ms on one A100), and 2.19x on JAX. A 100-hour Keras 2 job becomes 44.1 hours.</li>
+<li><strong>The ecosystem already voted:</strong> PyTorch 59.0M PyPI downloads in 30 days vs TensorFlow 11.9M, Keras 11.4M, JAX 8.7M. TensorFlow is in maintenance mode since March 2026; Keras 3 is the migration path that doesn't require a rewrite.</li>
+<li><strong>Pick on hardware and team, not ideology.</strong> JAX for TPU/speed, TensorFlow for existing production, PyTorch for ecosystem — and measure all three, because the switch is one environment variable.</li>
+<li><strong>The switch costs one line.</strong> <code>KERAS_BACKEND</code> before import; <code>keras.ops</code> inside custom layers; <code>keras.distribution</code> for multi-device. That is the whole migration.</li>
+</ul>
+<p><em>Honesty note: accuracy figures (96.4/96.9/96.9%) and PyPI download counts are Neurohive's October 2026 published run (Keras 3.15.1, PyTorch 2.14, TensorFlow 2.21), not this notebook's measurements — the notebook recomputes the spreads and ratios from those published figures. BERT step times (486.00 / 214.49 / 222.37 ms) are the Keras team's published A100 benchmark, averaged over 100 steps; "usually JAX is fastest" is the Keras team's summary claim, and BERT is the counterexample in their own table. TensorFlow maintenance-mode status is Google's March 2026 position as reported by Neurohive. The decision-matrix scores are editorial judgement, labelled as such. No Meta content per the standing exclusion.</em></p>
+<p><em>Companion notebook: <code>keras3_backends.ipynb</code> — backend accuracy-parity check, BERT speedup recompute with the 100-hour job arithmetic, PyPI download ratios, and a same-weights/same-answer toy verification across two computation paths, all exec-tested.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/keras3_backends.ipynb">keras3_backends.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

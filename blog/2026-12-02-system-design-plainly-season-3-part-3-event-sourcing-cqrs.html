@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 3, Part 3: Event Sourcing & CQRS | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 3, Part 3: Event Sourcing & CQRS</h1>
+<div class="meta">2026-12-02 &middot; System design (Season 3, Part 3 — event sourcing & CQRS)</div>
+<article class="post">
+<p>Part 2 settled the delivery question: a message arrives at-least-once, and idempotency does the rest. This part asks the question that comes the moment you stop and look at your database: <strong>what do you actually store — the current state, or the history that produced it?</strong> Most systems store the state: the balance is $100. Event sourcing stores the history instead: <code>Deposited(+50)</code>, <code>Deposited(+70)</code>, <code>Withdrawn(-20)</code> — and $100 is what you get when you add them up. CQRS is the companion split: one model for writes, a different model for reads, each shaped for its own job.</p>
+<p>The season's benchmark hook is the price of that choice, measured in the companion notebook's seeded simulation (seed 42, 200,000 events across 1,000 accounts): replaying the whole log takes <strong>about 0.1 seconds</strong>; running a non-idempotent projection twice doubles every balance to exactly <strong>2.00x</strong> with no error; a snapshot makes a 100,000-event aggregate <strong>60x</strong> faster to rebuild and a 200-event aggregate <strong>9.3x slower</strong>; and a point query on the read model is roughly <strong>5,800x</strong> faster than recomputing from the log. The pattern is powerful and the failure modes are silent — which is exactly why it deserves its own part.</p>
+<h2>The ELI5 version</h2>
+<p>A normal database is a whiteboard: it shows the current balance, and every update erases what was there before. If someone asks "what was the balance last Tuesday?" or "who changed this, and when?", the whiteboard shrugs. An event-sourced system is a ledger: every change is a new line that never gets erased, and the current balance is the sum of the lines. The ledger can answer any question about the past, because the past is still there.</p>
+<p>CQRS is the second idea, and it is independent — you can use it without event sourcing. <strong>Command Query Responsibility Segregation</strong> means the write side and the read side are different models. Writes go to the ledger, validated against business rules. Reads come from a <strong>read model</strong>: a precomputed view shaped exactly like the screen that needs it, rebuilt from the ledger by a projector. The write side is optimized for correctness; the read side is optimized for speed. They meet only through events.</p>
+<p>The catch, and the reason this pattern has a reputation for eating teams alive, is the word "eventually": the read model is updated <em>after</em> the write lands, so for a short window the two disagree. That lag is a number, not a mystery — the notebook prices it below — and whether you can live with it decides whether this pattern fits your system at all.</p>
+<h2>Store the history, derive the state</h2>
+<p><img alt="Replay time vs event count: 10K events 12 ms, 50K 60 ms, 100K 120 ms, 200K 240 ms (model), 1M 1,200 ms. Measured: 104 ms for 200K events in a pure-Python fold." src="assets/es_replay.png" /></p>
+<p>The first objection to event sourcing is always performance: "you want me to replay a million events every time I need a balance?" The answer is that replay is a linear fold, and linear folds are fast. The notebook's pure-Python loop replays 200,000 events in about 0.1 seconds — measured 85–115 ms across runs — and a vectorized fold does it in 17 ms. A million events is about 1.2 seconds in the slow path and a rounding error in the fast one. Replay at this scale is routine, not an emergency operation: an independent measurement (js-tools' Lesson 14, 200,000 events on PostgreSQL) reports 235 ms for the same job.</p>
+<p>That changes the shape of the decision. The cost of event sourcing is not replay speed — it is everything around it: storing the log (9.6 MB of events vs 8 KB of current state in the notebook's simulation, a 1,200x storage ratio), evolving event schemas over years, and building the projector that keeps the read model in sync. The log is cheap to read and expensive to <em>live with</em>. Teams that adopt the pattern for the audit trail and then discover they also bought a schema-migration discipline are the ones that regret it; teams that adopt it <em>because</em> they need the audit trail never look back.</p>
+<p>The honest rule: event sourcing earns its keep for a handful of core aggregates — money, orders, permissions — where the history itself is the product. It does not earn its keep for the whole system. Store the history where the history matters; store the state everywhere else.</p>
+<h2>Idempotency is not optional — it is the whole game</h2>
+<p><img alt="Total balance across 1,000 accounts: true $18,024,591; naive projection run twice $36,049,182 (2.00x); idempotent projection run twice $18,024,591 (exact)." src="assets/es_idempotency.png" /></p>
+<p>Here is the failure mode that defines this pattern. A projector crashes halfway through rebuilding the read model, restarts, and replays the same events again. If the projection is not idempotent — if applying an event twice changes the result — the read model is now wrong, and nothing tells you. In the notebook, the naive projection run twice produces a total balance of <strong>$36,049,182 instead of $18,024,591: exactly 2.00x</strong>, with no error thrown, no exception, no warning. Every account looks plausible. Every account is wrong.</p>
+<p>The fix is one rule, applied everywhere: <strong>a projection must be a function of the event, not of how many times it ran.</strong> In practice that means deduplicating by event ID — the notebook's idempotent projector tracks seen IDs and the double run lands exactly on the truth, $0 of error — or designing the update to be naturally idempotent (set the status to <code>SHIPPED</code> rather than incrementing a counter). This is the same idempotency Part 1 demanded for message delivery, now inside your own database: at-least-once delivery plus a non-idempotent projector is a corruption machine with a friendly API.</p>
+<p>Test it the way the notebook does: run the projector twice over the same log and diff the read model against the truth. If the diff is nonzero, you do not have a projection bug — you have a data-corruption bug that will fire the first time a deploy restarts mid-replay. That test belongs in CI, not in a runbook.</p>
+<h2>Snapshots: a conditional tool, not a mandatory step</h2>
+<p><img alt="Snapshot speedup vs full replay by aggregate length: 200 events 0.11x, 1,000 events 0.60x, 2,000 events 1.20x, 10,000 events 6.00x, 100,000 events 60.00x (log scale)." src="assets/es_snapshot.png" /></p>
+<p>The standard answer to "replay is slow for long aggregates" is snapshots: every 1,000 events, save the aggregate's state, so a rebuild loads the latest snapshot and replays only what came after. The standard answer is half right. In the notebook's model — 1.2 µs per event folded, 2.0 ms to fetch and deserialize a snapshot — a snapshot <em>loses</em> on short aggregates: at 200 events it is 0.11x the speed of a plain replay, i.e. <strong>9.3x slower</strong>, because you pay the full snapshot fetch to skip 200 events. At 1,000 events it is still slower (0.60x). It breaks even around 2,000 events, wins <strong>6x at 10,000</strong>, and <strong>60x at 100,000</strong>.</p>
+<p>The independent measurement agrees on the shape, if not the exact numbers: js-tools' Lesson 14 finds a snapshot 6.6x faster on a 100,000-event aggregate and 2.6x slower on a 200-event one. The lesson is the same in both: <strong>snapshot the aggregates that are long, and only those.</strong> A snapshot policy applied blindly to every aggregate is a tax on the short ones — and most aggregates in a real system are short. Snapshot by measured length, not by policy.</p>
+<h2>CQRS: the read model is a cache you rebuild</h2>
+<p><img alt="Point-query latency: materialized view 2.9 µs vs recompute-from-log 16,471 µs (log scale, ~5,800x); projection lag at a 50K events/s projector: 1K-event burst 0.02 s, 10K 0.20 s, 50K 1.00 s." src="assets/es_cqrs.png" /></p>
+<p>This is what the split buys you. A point query — "what is account 417's balance?" — takes <strong>2.9 µs against the materialized view and 16.5 ms recomputed from the log</strong>, roughly 5,800x faster. That gap is the entire CQRS pitch: the read model is shaped exactly like the query, so the query is a lookup instead of a computation. The published EventStoreDB numbers tell the same story at production scale: materialized-view reads at 2.1 ms p99 versus 45 ms for live aggregation and 120 ms for traditional JOINs.</p>
+<p>The price is the lag, and the lag is a number you can put in a service-level agreement. At a projector applying 50,000 events per second, a 1,000-event burst leaves the read model 0.02 s stale; a 10,000-event burst, 0.20 s; a 50,000-event burst, a full second. That is the eventual-consistency bill, and it arrives in the user experience as "I just paid and my balance hasn't changed." If your product cannot tolerate a one-second stale read after a burst, CQRS is the wrong pattern — or the projector needs to be faster, the bursts need batching, or the read that must be fresh needs to go to the write side. All three are legitimate answers; pretending the lag is zero is not.</p>
+<h2>Why it breaks: the failure modes, ranked</h2>
+<ol>
+<li><strong>Schema evolution.</strong> Events are forever, and your understanding of them is not. A <code>PriceChanged</code> event from 2024 means something different from the same event in 2026, and the log contains both. The fix is <strong>upcasting</strong> — a translation layer that rewrites old events into the current schema on read — and the upcasting layer only ever grows. Budget for it on day one.</li>
+<li><strong>Ordering across partitions.</strong> Inside one aggregate's stream, order is total and safe. Across aggregates, it is not: two services can emit events "at the same time" and no clock will tell you which came first. If a business rule spans aggregates, you need a saga (Season 2, Part 4) or you need to rethink the boundary.</li>
+<li><strong>The dual-write problem.</strong> Writing the event <em>and</em> updating a read model in the same request is two writes pretending to be one. If the first succeeds and the second fails, the models diverge silently. The fix is the outbox pattern (Season 2, Part 4): write the event and the outbox row in one transaction, let a relay publish from the outbox. Never dual-write without it.</li>
+<li><strong>The immutable log meets the right to be forgotten.</strong> An append-only log and a deletion request are in direct conflict. The standard answers — crypto-shredding (encrypt personal data with a per-user key, delete the key) or tombstone events that the projector honors — both work, and both need to be designed in before the first regulator asks, not after.</li>
+<li><strong>Ad-hoc queries die.</strong> The cheapest thing in a CRUD system — "just run a query" — is the most expensive thing here, because the read model only answers the questions it was built to answer. Every new question is a new projection, a new deployment, and a backfill. Teams that live in ad-hoc SQL will hate this pattern daily.</li>
+</ol>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>Store the history where the history is the product.</strong> Replay is fast — 200,000 events in ~0.1 s — so the cost of event sourcing is schema evolution and projector discipline, not replay speed.</li>
+<li><strong>A non-idempotent projection is a corruption machine.</strong> Run twice, every balance doubles to exactly 2.00x, silently. Deduplicate by event ID, and test the double-run in CI.</li>
+<li><strong>Snapshots are conditional.</strong> They lose 9.3x on a 200-event aggregate and win 60x on a 100,000-event one. Snapshot by measured length, not by policy.</li>
+<li><strong>CQRS buys a ~5,800x faster point query and charges a priced lag.</strong> A 50,000-event burst at a 50K-events/s projector means a 1.00 s stale read — put that number in the SLA or don't use the pattern.</li>
+<li><strong>CQRS does not require event sourcing, and event sourcing does not require CQRS.</strong> The expensive part is the log, not the split. Adopt each half only where it pays.</li>
+</ul>
+<p><em>Next in Season 3: Part 4 — Search: inverted indexes, plainly. Follow <a href="https://dev.to/danielsamfdo">danielsamfdo on dev.to</a> for the next part.</em></p>
+<p><em>Honesty note: replay, idempotency, snapshot, storage, and query-latency figures are measured in the companion notebook (seed 42, 200,000 events, 1,000 accounts, in-memory Python fold; replay 85–115 ms across runs, quoted as ~0.1 s; point-query ratio 5,600–6,000x across runs, quoted as ~5,800x). Snapshot figures use the notebook's stated model (1.2 µs/event fold, 2.0 ms snapshot fetch/deserialize, snapshots every 1,000 events) — a model, not a production measurement. The js-tools Lesson 14 figures (235 ms replay, 6.6x snapshot win / 2.6x loss) and EventStoreDB p99 figures (2.1 ms vs 45 ms vs 120 ms) are independent published measurements, cited as such. The 48-bytes-per-event storage figure is an assumed event size for illustration. No Meta content per the standing exclusion.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/event_sourcing_cqrs.ipynb">event_sourcing_cqrs.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
