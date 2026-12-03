@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The $0.94 Question: TPU Inference, Measured in Dollars per Million Tokens | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>The $0.94 Question: TPU Inference, Measured in Dollars per Million Tokens</h1>
+<div class="meta">2026-12-03 &middot; GDE #15 / TPU inference (v5e vs Trillium vs Ironwood vs H100 — $/1M tokens, KV memory wall, commitment ladder)</div>
+<article class="post">
+<p>On a like-for-like Llama 70B serving workload at on-demand list prices, Google Cloud's Trillium (TPU v6e) costs about <strong>$0.94 per million output tokens</strong> — and an AWS H100 costs about <strong>$0.91</strong>. A dead heat. But put Trillium on a three-year commitment and the same workload drops to <strong>$0.42 per million tokens</strong>, less than half the H100's price. Same silicon, same model, 55% cheaper — because on TPUs, <em>how you buy the hardware</em> matters as much as which hardware you buy.</p>
+<p>This is GDE post #15, and it is the hardware-decision post for the whole TPU lane. GDE #8 covered the framework half — running vLLM on TPU, TorchTPU, XLA compile times, kernel gaps. This post covers the silicon underneath it: what a TPU actually is, what changes when you move inference from a GPU to a TPU, and the dollars-per-million-tokens arithmetic that decides which one wins for your workload. Every number below is recomputed in the companion notebook from Google Cloud's published price list (checked September–November 2026) and Qovery's October 2026 Llama 70B comparison.</p>
+<h2>The ELI5 version</h2>
+<p>A GPU is a flexible workshop: thousands of small workers that can each do almost any job, so it handles whatever code you throw at it. A TPU is an assembly line built for exactly one job — matrix multiplication. Its core, the Matrix Multiply Unit (MXU), is a systolic array: numbers flow through a grid of multipliers like parts down a conveyor belt, each one doing its multiply-add as the data passes, instead of fetching operands from memory for every operation. For the dense matmuls that dominate LLM inference, that conveyor belt is brutally efficient. For anything that <em>isn't</em> a dense matmul — a custom kernel, a weird activation, a sparse op — the assembly line stalls, and the flexible workshop wins.</p>
+<p>That single trade-off explains nearly everything that follows: TPUs win when your workload is dense matmuls at large batch sizes on committed capacity. GPUs win when it is anything else.</p>
+<h2>The silicon ladder: four TPUs, one GPU</h2>
+<p><img alt="Peak bf16 TFLOPS and on-demand price per chip-hour for TPU v5e, v5p, Trillium (v6e), Ironwood (v7), and NVIDIA H100. Trillium: 918 TFLOPS at $2.70/hr. Ironwood: 2,307 TFLOPS at $12.00/hr. H100: 989 TFLOPS at $6.88/hr." src="assets/tpu_ladder.png" /></p>
+<p>Google's current lineup, from the published price list:</p>
+<table>
+<thead>
+<tr>
+<th>Chip</th>
+<th>Peak bf16 TFLOPS</th>
+<th>HBM per chip</th>
+<th>HBM bandwidth</th>
+<th>Max pod</th>
+<th>On-demand $/chip-hr</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>TPU v5e</td>
+<td>197</td>
+<td>16 GB</td>
+<td>800 GB/s</td>
+<td>256 chips</td>
+<td>$1.20</td>
+</tr>
+<tr>
+<td>TPU v5p</td>
+<td>459</td>
+<td>95 GiB</td>
+<td>2.77 TB/s</td>
+<td>8,960 chips</td>
+<td>$4.20</td>
+</tr>
+<tr>
+<td>Trillium (v6e)</td>
+<td>918</td>
+<td>32 GB</td>
+<td>1.64 TB/s</td>
+<td>256 chips</td>
+<td>$2.70</td>
+</tr>
+<tr>
+<td>Ironwood (v7)</td>
+<td>2,307 (4,614 fp8)</td>
+<td>192 GiB</td>
+<td>7.37 TB/s</td>
+<td>9,216 chips</td>
+<td>$12.00</td>
+</tr>
+<tr>
+<td>NVIDIA H100 (AWS)</td>
+<td>989</td>
+<td>80 GB</td>
+<td>3.35 TB/s</td>
+<td>8 GPUs/node</td>
+<td>~$6.88</td>
+</tr>
+</tbody>
+</table>
+<p>Three things jump out. First, Trillium has nearly the H100's peak compute (918 vs 989 TFLOPS) at 39% of the hourly price — but only 32 GB of HBM against the H100's 80 GB, and half the memory bandwidth. Second, Ironwood is the generational jump: 6x Trillium's HBM and 2.5x its bf16 compute, priced at $12/hr. Third, v5p is the odd one: more memory (95 GiB) and a far bigger pod (8,960 chips) than Trillium, but less compute per dollar — it is a training chip that happens to serve, not a serving chip.</p>
+<h2>What actually changes: five differences that decide the bill</h2>
+<p><strong>1. You compile; you don't write kernels.</strong> GPUs run CUDA kernels, and the ecosystem has spent a decade hand-optimizing them (FlashAttention, fused kernels, custom ops). TPUs run XLA: your model is compiled ahead of time into a static graph, and the compiler — not you — decides how the MXU is fed. The upside is that a compiled model runs at near-peak MXU utilization with no kernel-launch overhead. The price is <em>static shapes</em>: variable-length sequences get padded to the largest bucket, and every new shape triggers a recompile. GDE #8 measured the compile-cache effect directly — recompiles are the tax you pay for the assembly line.</p>
+<p><strong>2. The memory wall is the binding constraint.</strong> LLM decoding is memory-bandwidth-bound, not compute-bound: each generated token reads the whole model and the whole KV cache. So the number that caps your concurrency is HBM per chip, not TFLOPS. For an 8B GQA model at 4K-token sequences (128 KB of KV per token, FP8 weights), one chip holds about <strong>16 concurrent sequences on v5e, 48 on Trillium, 174 on v5p, 368 on Ironwood, and 144 on an H100</strong>. v5e's 16 GB is so small that the model weights alone eat half of it. Trillium is 3x v5e's concurrency at 2.25x the price — a genuine improvement, but still a third of the H100's. Ironwood is the first TPU where memory stops being the story.</p>
+<p><img alt="Concurrent 4K-token sequences per chip for an 8B GQA model with FP8 weights: v5e 16, Trillium 48, v5p 174, Ironwood 368, H100 144. Memory, not FLOPS, caps concurrency." src="assets/tpu_kv_capacity.png" /></p>
+<p><strong>3. Prefill loves TPUs; decode is a negotiation.</strong> Prefill is compute-bound (big matmuls over the whole prompt), so the MXU shines and Trillium's $0.29/hr per 100 peak TFLOPS — the cheapest peak compute on the list — turns into real throughput. Decode is bandwidth-bound (one token at a time, streaming weights and KV), so HBM bandwidth and capacity decide, and the H100's 3.35 TB/s and 80 GB fight back. That is exactly why the measured Gemma 4 result from GDE #8 split the way it did: Trillium delivered 1.62–1.68x a v5e chip's throughput on workloads that fit in 16 GB, and 2.32–2.77x on workloads that didn't. The hardware that wins depends on which phase dominates your traffic.</p>
+<p><strong>4. Scale-out is a different machine.</strong> TPUs connect over Google's Inter-Chip Interconnect (ICI) into pods: 256 chips for v5e/Trillium, 8,960 for v5p, 9,216 for Ironwood. A pod is one machine from the compiler's point of view — no per-node networking code, no NCCL tuning. For serving, that matters less than for training, but it is why the largest dense deployments (Gemini serving, for example) sit on TPUs: the interconnect is part of the chip's design, not an afterthought.</p>
+<p><strong>5. You buy capacity, not servers.</strong> TPUs are priced per chip-hour <em>including the host VM</em>, sold as slices (v6e-1, v6e-8, and so on), with three discounts stacked on top of on-demand: Flex-start (dynamic work queues) at 50% off, 1-year commitments at 30% off, 3-year at 55% off. Trillium's $2.70/hr becomes <strong>$1.35 flex-start, $1.89 on one year, $1.22 on three years</strong>. GPUs on AWS are priced per instance-hour with their own reservation system, but the TPU discount ladder is steeper — and it is the whole reason the committed $/1M-token number ($0.42) is less than half the on-demand one ($0.94).</p>
+<h2>The dollars-per-million-tokens math</h2>
+<p><img alt="Cost per million output tokens on a Llama 70B workload: H100 on-demand $0.91, Trillium on-demand $0.94, Trillium 1-year $0.66, Trillium 3-year $0.42. The commitment, not the chip, is the discount." src="assets/tpu_dollars_per_million.png" /></p>
+<p>The Qovery comparison (October 2026, Llama 70B, on-demand list prices) is the cleanest head-to-head published: <strong>Trillium $0.94 vs H100 $0.91 per million output tokens</strong>. Neither chip is cheaper by default. The notebook turns that into the decision rule: cost per million tokens is just (chips × $/chip-hour) ÷ (tokens per hour) × 1M, so the winner is whoever sustains more tokens per dollar. An 8-chip Trillium host costs $21.60/hr on demand ($9.76/hr on a 3-year commitment), and either way it must sustain ~6,400 tokens/s across the host (~800 per chip) to hit its tier's $/1M figure — the commitment doesn't make the chip faster, it lowers the price at any fixed throughput by 55%.</p>
+<p><img alt="On-demand cost per hour per 100 peak bf16 TFLOPS: Trillium $0.29, Ironwood $0.52, v5e $0.61, H100 $0.70, v5p $0.92. Cheapest peak FLOPS is not cheapest tokens." src="assets/tpu_cost_per_100tflops.png" /></p>
+<p>And the trap to avoid: cheapest peak FLOPS is not cheapest tokens. Trillium is the cheapest peak compute on the list at <strong>$0.29/hr per 100 TFLOPS</strong>, against $0.52 for Ironwood, $0.61 for v5e, $0.70 for the H100, and $0.92 for v5p. But the third-party Gemma 4 measurement found Trillium's value vs v5e was only <strong>0.73x when the workload fit in 16 GB</strong> — you pay 2.25x the chip-hour for 1.62–1.68x the throughput — and <strong>1.13x when it didn't fit</strong>. FLOPS per dollar is a price tag; tokens per dollar is the bill.</p>
+<h2>When TPU wins, when GPU wins</h2>
+<table>
+<thead>
+<tr>
+<th>Workload</th>
+<th>Pick</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Large-batch dense serving, committed capacity</td>
+<td>Trillium / Ironwood</td>
+<td>Cheapest $/token at scale; MXU utilization high; 55% commitment cut</td>
+</tr>
+<tr>
+<td>Small model that fits in 16 GB</td>
+<td>v5e</td>
+<td>$1.20/hr is the cheapest accelerator-hour Google sells; 0.73x value trap doesn't apply if you stay on v5e</td>
+</tr>
+<tr>
+<td>Prefill-heavy traffic (long prompts, RAG)</td>
+<td>Trillium</td>
+<td>Compute-bound phase, MXU at peak</td>
+</tr>
+<tr>
+<td>Custom kernels, sparse ops, new architectures</td>
+<td>H100 / GPU</td>
+<td>CUDA ecosystem; XLA recompile and kernel gaps bite</td>
+</tr>
+<tr>
+<td>Small batch / latency-sensitive decode</td>
+<td>H100</td>
+<td>80 GB HBM + 3.35 TB/s bandwidth; more KV headroom per chip</td>
+</tr>
+<tr>
+<td>Training at pod scale</td>
+<td>v5p / Ironwood</td>
+<td>8,960–9,216-chip pods, ICI interconnect</td>
+</tr>
+<tr>
+<td>Bursty, unpredictable traffic</td>
+<td>GPU spot / Flex-start TPU</td>
+<td>On-demand TPU pricing punishes idle chips; flex-start halves it</td>
+</tr>
+</tbody>
+</table>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>TPU vs GPU is a $0.94 vs $0.91 question on demand, and a $0.42 vs $0.91 question on a 3-year commitment.</strong> The purchase mode is the discount, not the chip.</li>
+<li><strong>Memory, not FLOPS, caps TPU serving.</strong> 16 GB (v5e) to 32 GB (Trillium) to 192 GB (Ironwood) is the ladder that matters; KV concurrency goes 16 → 48 → 368 sequences per chip for an 8B model.</li>
+<li><strong>Prefill loves TPUs, decode negotiates.</strong> The phase mix of your traffic decides the winner more than the spec sheet does.</li>
+<li><strong>Cheapest peak FLOPS ≠ cheapest tokens.</strong> Trillium at $0.29/hr per 100 TFLOPS still loses on value (0.73x) to v5e when the workload fits in 16 GB.</li>
+<li><strong>Ironwood changes the memory story.</strong> 192 GiB per chip is the first TPU where HBM stops being the binding constraint for serving — watch its vLLM support mature; as of the October release, vLLM tests Ironwood in CI while v6e/v5e/v5p support in <code>vllm-torchtpu</code> is still experimental.</li>
+</ul>
+<p><em>Honesty note: prices are Google Cloud / AWS published list rates checked September–November 2026 and vary by region and commitment; the H100 figure is an AWS list price via Qovery, October 2026. The $0.94/$0.91/$0.42 per-million-token figures are Qovery's Llama 70B comparison, one workload, not a controlled A/B. Throughput thresholds in the notebook are arithmetic from list prices, not measured throughput. Gemma 4 throughput ratios are third-party measurements on one model and one output length — read them as shape, not delta. No excluded-vendor content, per the standing exclusion.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/tpu_inference_cost.ipynb">tpu_inference_cost.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

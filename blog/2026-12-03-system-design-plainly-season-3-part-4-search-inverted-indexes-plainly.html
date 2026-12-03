@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 3, Part 4: Search: Inverted Indexes, Plainly | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 3, Part 4: Search: Inverted Indexes, Plainly</h1>
+<div class="meta">2026-12-03 &middot; System design (Season 3, Part 4 — inverted indexes, posting lists, BM25)</div>
+<article class="post">
+<p>Ask a search engine for "inverted index" and it answers in <strong>5–50 milliseconds</strong> — across 10 million documents. Ask <code>grep</code> the same question over the same 10 million documents and you wait minutes, because <code>grep</code> reads every document and the search engine reads almost none of them. The difference is one data structure, invented before the web existed, and still the beating heart of every search box you use: the <strong>inverted index</strong>.</p>
+<p>This is Season 3, Part 4. Season 1 covered B-trees and database indexes; this is the other index — the one that maps <em>words to documents</em> instead of keys to rows, and makes "find the needle" a lookup instead of a scan.</p>
+<h2>The ELI5 version</h2>
+<p>A normal index — the one in the back of a textbook — maps a topic to page numbers. "Inverted index: pages 42, 87, 130." A search engine's inverted index is the same idea, scaled up: every distinct word in the corpus maps to the list of documents containing it. That list is called a <strong>posting list</strong>, and each entry (a <strong>posting</strong>) records the document ID, how many times the word appears, and where.</p>
+<p>A query is then not a scan but a <strong>set intersection</strong>: "inverted" AND "index" means walk the two posting lists together and keep the document IDs that appear in both. Both lists are sorted, so the merge is a single linear pass — and with the compression and skip tricks below, it is sub-millisecond even when the lists are millions of entries long. The work is proportional to the number of <em>matching</em> documents, never to the size of the corpus. That is the whole trick.</p>
+<h2>Anatomy: dictionary, postings, and three layers of clever</h2>
+<p><img alt="A term dictionary maps each word to its posting list of sorted document IDs; a two-term query intersects the lists. Query cost scales with matches, not corpus size." src="assets/search_anatomy.png" /></p>
+<p><strong>The term dictionary.</strong> Every distinct token in the corpus gets one entry. Lucene stores the dictionary as a finite-state transducer (FST) — a compressed automaton — so looking up a term costs <strong>O(|term|)</strong>, proportional to the length of the word, regardless of whether the vocabulary has ten thousand terms or ten million. The dictionary is the only part that grows with vocabulary size; everything else grows with the corpus.</p>
+<p><strong>Posting lists and delta encoding.</strong> A posting list is a sorted sequence of document IDs. Storing raw 32-bit IDs wastes space, so Lucene stores <em>gaps</em> between consecutive IDs instead — small numbers compress well. The gaps are packed in blocks of 128 with Frame-of-Reference (FOR) encoding: take the largest gap in the block, use exactly that many bits for every gap in the block, and let a few oversized gaps be exceptions (PForDelta). The result is a few bits per document ID instead of 32. The notebook measures this on a toy corpus: raw IDs at 32 bits each vs delta gaps averaging 5.1 bits and FOR-packed blocks at 8.2 bits — a <strong>~4x compression</strong> that also makes the lists faster to scan, because less data crosses the memory bus.</p>
+<p><img alt="Posting-list compression on a 5,000-posting toy list: raw 32-bit IDs vs delta-encoded gaps (5.1 bits avg) vs FOR bit-packing in 128-doc blocks (8.2 bits avg) — 3.9x smaller." src="assets/search_for_compression.png" /></p>
+<p><strong>Skip lists.</strong> For an AND query, the naive merge walks both lists from the start. Skip lists store jump pointers every 128 documents, so the merge can leap past whole blocks that cannot match. Combined with galloping search (exponential probing into the longer list), the intersection of a rare term and a common term costs roughly the size of the <em>shorter</em> list, not the longer one. This is why "obscure-word AND the" is fast: the engine walks the rare term's short list and gallops through "the"'s enormous one.</p>
+<p><img alt="Query time vs corpus size on a log scale: a linear scan grows with the corpus; an inverted-index lookup stays flat. At 10M documents the scan takes minutes and the index takes milliseconds." src="assets/search_scan_vs_index.png" /></p>
+<h2>Ranking: BM25, or why "the" doesn't win</h2>
+<p>Retrieval finds the candidates; ranking orders them. The industry default is <strong>BM25</strong>, and it rests on three intuitions:</p>
+<ol>
+<li><strong>Term frequency saturates.</strong> A document that says "cache" 10 times is more relevant than one that says it once — but not 10x more. BM25's <code>k1</code> parameter (default <strong>1.2</strong>) bends the curve so the 2nd mention matters much more than the 20th.</li>
+<li><strong>Rare terms outweigh common ones.</strong> "Inverted" appearing in 100 documents is far more discriminating than "the" appearing in 9 million. Inverse document frequency (IDF) weights the rare term up.</li>
+<li><strong>Short documents count more.</strong> A match in a 50-word note beats the same match buried in a 5,000-word page. The <code>b</code> parameter (default <strong>0.75</strong>) normalizes for document length.</li>
+</ol>
+<p><img alt="BM25 score vs term frequency for a short document and a long one, with k1=1.2, b=0.75. The curve saturates: the 20th mention adds almost nothing, and the short document scores higher throughout." src="assets/search_bm25.png" /></p>
+<p>The defaults — <code>k1=1.2, b=0.75</code> — work surprisingly well out of the box, which is why almost nobody tunes them until relevance becomes a product problem. In 2026 BM25 has a second life as the sparse half of hybrid RAG: embeddings catch meaning, BM25 catches exact identifiers, error codes, part numbers, and rare tokens that embeddings blur. Production retrieval stacks run both and merge the results.</p>
+<h2>The write path: immutable segments</h2>
+<p>Lucene never updates an index in place. New documents buffer in memory and, at refresh (default every <strong>1 second</strong>), flush as a new <strong>segment</strong> — a self-contained mini inverted index with its own dictionary, postings, stored fields, and doc values. Segments are immutable, which buys three things: no read locks (readers never block writers), aggressive caching (a segment's data never changes under the cache), and crash safety (a half-written segment is simply discarded).</p>
+<p>The cost is merge debt. A busy index accumulates hundreds of small segments, and a background merge process continuously compacts them into larger ones — the same log-structured-merge idea as LSM trees, applied to search. Deletes are tombstones, not removals: a document is marked deleted and physically disappears only when its segment merges. The trade-off is visible in production as merge I/O competing with query latency, and it is the first thing to tune when p99 latency creeps up.</p>
+<h2>Why it breaks: four failure modes</h2>
+<p><strong>Hot terms.</strong> A term in 90% of documents has a posting list nearly as long as the corpus. Every query touching it pays for that list. The fix is tiered: skip lists and Block-Max WAND let the engine prune blocks whose maximum possible score can't make the top-K, so it never fully decodes the hot list. If your p99 is dominated by one term, check whether it should be a stop word — or a filter, not a scored term.</p>
+<p><strong>Mapping explosions.</strong> In Elasticsearch, every new field name becomes a mapping entry, and a single bad client that sends <code>user_48291</code> as a field name can create tens of thousands of fields — each with its own dictionary. The fix is strict mappings and <code>index.mapping.total_fields.limit</code>, set <em>before</em> the incident, not after.</p>
+<p><strong>Deep pagination.</strong> Page 1 of results is cheap; page 10,000 is not, because the engine must score and sort everything before it. <code>search_after</code> (a cursor) replaces offset pagination in every production system that survived its first incident.</p>
+<p><strong>Shard hotspots.</strong> Sharding splits the index by document, and queries fan out to every shard. If one shard holds the popular documents — a celebrity's posts, this week's news — it becomes the bottleneck for every query. Routing by a balanced key, or splitting hot content into its own index, is the fix; adding shards to a cold index is not.</p>
+<h2>The interview angle</h2>
+<p>"Design a search engine" is a system-design staple, and the inverted index is the answer's center of gravity. The strong answer starts here: dictionary (FST) + posting lists (delta + FOR, blocks of 128) + skip lists, then BM25 on top, then segments and merges for the write path, then sharding for scale. The follow-ups that separate candidates: what breaks when one term is in 90% of documents, how you paginate past page 1,000, and why you would add a vector index beside the inverted one instead of replacing it (hint: exact tokens vs meaning — the 2026 hybrid answer).</p>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>An inverted index turns search from a scan into a lookup.</strong> Work scales with matches, not corpus size: 10M documents answer in 5–50 ms.</li>
+<li><strong>Compression is performance, not just storage.</strong> Delta + FOR packing in blocks of 128 cuts posting lists to ~8 bits per doc ID — ~4x smaller and faster to scan.</li>
+<li><strong>BM25's three intuitions — saturation (<code>k1=1.2</code>), rarity (IDF), length normalization (<code>b=0.75</code>) — are the ranking defaults the whole industry runs on</strong>, and in 2026 they are the sparse half of hybrid RAG.</li>
+<li><strong>Segments are immutable; merges are the tax.</strong> No read locks and crash safety on the write path, merge I/O on the read path.</li>
+<li><strong>The failure modes are operational, not algorithmic:</strong> hot terms, mapping explosions, deep pagination, shard hotspots — all four are fixed at index-design time, not query time.</li>
+</ul>
+<p><em>Follow for the next part — Season 3, Part 5 is Bloom filters and probabilistic structures, and Part 6 takes on data lakes vs warehouses vs lakehouses. More on dev.to: <a href="https://dev.to/danielsamfdo">@danielsamfdo</a>.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/inverted_index_search.ipynb">inverted_index_search.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
