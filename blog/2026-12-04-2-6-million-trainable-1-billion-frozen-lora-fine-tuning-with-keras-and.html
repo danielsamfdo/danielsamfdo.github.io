@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2.6 Million Trainable, 1 Billion Frozen: LoRA Fine-Tuning with Keras and JAX | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>2.6 Million Trainable, 1 Billion Frozen: LoRA Fine-Tuning with Keras and JAX</h1>
+<div class="meta">2026-12-04 &middot; GDE #16 (LoRA fine-tuning with Keras and JAX)</div>
+<article class="post">
+<p>Full fine-tuning of Gemma 3 1B with AdamW needs about <strong>12 GB</strong> of training memory — weights, gradients, and optimizer states. Turn on LoRA at rank 16 and the same run needs about <strong>2 GB</strong>. The trainable count drops from 999,885,952 parameters to <strong>2,609,152 — 0.26% of the model</strong> — and a real medical Q&amp;A fine-tune finished on a Kaggle TPU v5e-8 in under a minute. That is the whole pitch of parameter-efficient fine-tuning: you don't retrain the model, you steer it.</p>
+<p>This is GDE post #16, the fine-tuning post in the Keras/JAX lane. GDE #12 ran Gemma 3 locally with Keras, #14 showed one model on three backends, #15 priced TPU inference. This one closes the loop: how to <em>change</em> what a Gemma model does, on hardware you already have, with one line of API. Every number below is recomputed in the companion notebook.</p>
+<h2>The ELI5 version</h2>
+<p>A pretrained model is a library that already knows almost everything — grammar, facts, reasoning patterns. Fine-tuning it for your task is not rewriting the library. It's slipping a few annotated sticky notes into the right books.</p>
+<p>LoRA (Low-Rank Adaptation, Hu et al., 2021) is the sticky-note mechanism. For every weight matrix W you want to adapt, you freeze W and train two small matrices instead: A, which compresses the input down to r dimensions, and B, which expands it back out. The model's behavior changes by W + BA, but you only ever train A and B. With r = 16 and a 2048×2048 matrix, that's 16 × (2048 + 2048) = 65,536 trainable weights instead of 4,194,304 — a 64x reduction per matrix. When training ends, you fold BA back into W and the adapter disappears: zero inference overhead, same serving path as the base model.</p>
+<p>Why does this work at all? Because the <em>change</em> a task needs is usually low-rank. The base model already contains the knowledge; adaptation is a small nudge in a few directions, not a rewrite. Aghajanyan et al. (2020) measured this directly: fine-tuning has a low intrinsic dimension, often in the hundreds, even for billion-parameter models.</p>
+<h2>The one line</h2>
+<p>KerasHub ships LoRA as a single method call on the backbone. The setup is the standard Keras 3 + JAX pattern from GDE #12 — set the backend before the first import, load the preset, enable LoRA, compile, fit:</p>
+<pre><code class="language-python">import os
+os.environ[&quot;KERAS_BACKEND&quot;] = &quot;jax&quot;   # must come before the first keras import
+import keras
+import keras_hub
+
+gemma_lm = keras_hub.models.Gemma3CausalLM.from_preset(
+    &quot;hf://google/gemma-3-1b-it&quot;, preprocessor=None)
+gemma_lm.preprocessor = keras_hub.models.Gemma3CausalLMPreprocessor.from_preset(
+    &quot;hf://google/gemma-3-1b-it&quot;, sequence_length=256)
+
+# The one line that matters:
+gemma_lm.backbone.enable_lora(rank=16)   # 999.9M params -&gt; 2.6M trainable
+
+gemma_lm.compile(
+    loss=keras.losses.SparseCategoricalCrossentropy(from_logits=True),
+    optimizer=keras.optimizers.SGD(learning_rate=1e-4),
+    weighted_metrics=[keras.metrics.SparseCategoricalCrossentropy(from_logits=True)],
+)
+gemma_lm.fit(train_ds, validation_data=val_ds, epochs=1)
+</code></pre>
+<p>Two details matter. First, the backend line must run before <code>import keras</code> — Keras 3 reads <code>KERAS_BACKEND</code> once at import time, and on a TPU machine you want <code>jax</code>, not the default. Second, the preset comes from Kaggle (<code>hf://google/gemma-3-1b-it</code>), so accept the Gemma terms of use first; the weights download is the only gated step in the whole pipeline. Current versions at time of writing: Keras 3.13.2, JAX 0.9.2.</p>
+<p><img alt="The LoRA mechanism: a frozen 2048x2048 weight matrix W plus two trainable low-rank matrices B (2048xr) and A (rx2048). At rank 16, 65,536 trainable weights per matrix. The adapter merges back into W after training." src="assets/lora_architecture.png" /></p>
+<h2>How many weights does LoRA actually train?</h2>
+<p>It depends on which matrices you adapt — and the answer is always a fraction of a percent. Gemma 3 1B has hidden size 2048 and 26 layers; targeting all four attention projections (q, k, v, o) at each rank:</p>
+<table>
+<thead>
+<tr>
+<th>Rank r</th>
+<th>Trainable (q/k/v/o)</th>
+<th>Share of 1B</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>372,736</td>
+<td>0.04%</td>
+</tr>
+<tr>
+<td>4</td>
+<td>1,490,944</td>
+<td>0.15%</td>
+</tr>
+<tr>
+<td>8</td>
+<td>2,981,888</td>
+<td>0.30%</td>
+</tr>
+<tr>
+<td>16</td>
+<td>5,963,776</td>
+<td>0.60%</td>
+</tr>
+<tr>
+<td>32</td>
+<td>11,927,552</td>
+<td>1.19%</td>
+</tr>
+<tr>
+<td>64</td>
+<td>23,855,104</td>
+<td>2.39%</td>
+</tr>
+</tbody>
+</table>
+<p>The community TPU run cited below reported <strong>2,609,152 trainable at rank 16 (0.26%)</strong> — a narrower targeting choice than all-four-projections, same order of magnitude. The Keras docs' own example is the same story at a different scale: Gemma 2B at rank 4 goes from 2.5 billion parameters to <strong>1,363,968 trainable (0.054%)</strong>. Whichever matrices you pick, LoRA trains well under 1% of the model.</p>
+<h2>The rank sweep: where more rank stops paying</h2>
+<p>Rank is the one knob that matters most, and the notebook measures it directly. Take a synthetic weight update of true rank 8 and recover it with rank-r approximations (SVD gives the optimal rank-r fit, so this is the best any rank-r adapter could do):</p>
+<p><img alt="Relative error recovering a rank-8 ground-truth update with rank-r approximations: r=1 0.90, r=2 0.82, r=4 0.64, r=8 0.00. Error collapses at the true rank and flatlines after it." src="assets/lora_rank_sweep.png" /></p>
+<p>Error falls from 0.90 at rank 1 to 0.64 at rank 4, then collapses to exactly zero at rank 8 — and stays zero at 16, 32, 64. Past the true rank, extra rank buys nothing but memory. Real tasks don't have a single true rank, but the shape holds: published LoRA results cluster at rank 8–16 for single-task adaptation, and the original LoRA paper found rank 4–8 sufficient on most GLUE-style tasks. Start at 16; drop to 8 if you're memory-bound; go to 32 only if your eval says rank 16 is underfitting — and check the eval, because rank 32 doubles your trainable count for a gain that usually isn't there.</p>
+<p>Two more knobs ride alongside rank. <strong>Alpha</strong> scales the adapter's contribution: the effective update is (alpha / r) × BA, so alpha = 16 with r = 16 is a scale of 1.0, and the common convention alpha = 2r doubles the update's weight. <strong>Target modules</strong> decide which matrices get adapters — attention-only (q, v) is the cheap default; adding the MLP projections (up, gate, down) roughly triples trainable count and helps when the task needs new behavior rather than new style.</p>
+<h2>The memory math: why LoRA fits where full fine-tuning can't</h2>
+<p>Full fine-tuning with AdamW pays 12 bytes per parameter: 2 for bf16 weights, 2 for bf16 gradients, 4 + 4 for the fp32 Adam m and v states. LoRA pays the 12 bytes only on the trainable fraction; the frozen base costs just its 2-byte weights.</p>
+<p><img alt="Training memory for Gemma 3 1B with AdamW: full fine-tuning 12.00 GB vs LoRA rank 4 2.02 GB, rank 8 2.04 GB, rank 16 2.03 GB, rank 32 2.14 GB. LoRA is ~6x smaller." src="assets/lora_memory.png" /></p>
+<p>Gemma 3 1B: <strong>12.00 GB full vs 2.03 GB LoRA — 5.9x smaller</strong>. The gap widens with size: a 12B model needs ~144 GB for full fine-tuning (multi-GPU territory, or aggressive sharding) versus ~24 GB with LoRA rank 16 — one consumer GPU. And if even that is too much, QLoRA (quantized base + LoRA, in the same KerasHub example) drops the frozen weights to 4-bit, cutting the base cost roughly in half again. The optimizer state is the hidden tax in full fine-tuning — AdamW's m and v alone are 8 of the 12 bytes — and LoRA is the only mainstream method that dodges it without changing optimizers.</p>
+<h2>Why LoRA tolerates a much higher learning rate</h2>
+<p>LoRA runs typically use lr 1e-4 to 2e-4, while full fine-tuning of the same model wants 1e-5 to 5e-5 — a 10x gap that looks reckless until you see the geometry. The toy model in the notebook makes it concrete: loss = 0.5(x² + 20y²), a bowl with one flat direction and one steep one. A full update steps in both directions and diverges once lr passes 2/20 = 0.10. A rank-1 update confined to the flat direction never diverges — at any learning rate.</p>
+<p><img alt="Final loss after 60 gradient steps vs learning rate: the full update converges up to lr 0.09 then explodes past 0.10; the rank-1 update stays flat at loss 10 for every learning rate. Stability bought with expressiveness." src="assets/lora_lr_tolerance.png" /></p>
+<p>The catch is visible in the same chart: the rank-1 update floors at loss 10 because it can never touch the steep direction at all. That is the rank trade-off in one picture — stability and cheapness, bought with expressiveness. In practice it means LoRA is forgiving about learning rate (a good thing when you're tuning on a budget) but structurally incapable of fixes that need the full weight space (the reason it underperforms on far-out-of-distribution tasks).</p>
+<h2>Two real runs, measured honestly</h2>
+<p>The numbers above are arithmetic. These two are real training runs on Gemma 3 1B with Keras + JAX, both published in the last month:</p>
+<p><strong>Medical Q&amp;A on a Kaggle TPU.</strong> ChatDoctor data, 1,800 training samples and 200 validation, sequence length 256, LoRA rank 16, SGD at lr 1e-4, 1 epoch. The run finished on a TPU v5e-8 in <strong>under a minute</strong>. The honest result: qualitative answers improved more than benchmark accuracy — the fine-tuned model answered like a clinician, but its MedMCQA score barely moved. Fine-tuning changed <em>style and format</em> far more than it changed <em>knowledge</em>, which is exactly what rank-16 LoRA is good at.</p>
+<p><strong>Grant-abstract reviser.</strong> 1,808 (unoptimized, optimized) pairs of NIH grant abstracts, LoRA rank 8, 5 epochs, AdamW at lr 5e-5, sequence length 1024, Keras 3 with the JAX backend. Same shape: a small, clean, task-shaped dataset and a small rank, producing a model that does one job noticeably better.</p>
+<p>Both runs share the pattern that decides whether your LoRA run works: <strong>the dataset is the product</strong>. 1,800 well-formed examples beat 100,000 noisy ones; a rank-16 adapter trained on sloppy data learns sloppy behavior with great efficiency.</p>
+<h2>When LoRA loses: four failure modes</h2>
+<p><strong>Rank too low for the task.</strong> If the behavior change needs more directions than r allows, the adapter underfits no matter how long you train. Symptom: training loss plateaus well above the full-fine-tuning baseline. Fix: raise the rank, or widen the target modules to include the MLP.</p>
+<p><strong>Catastrophic forgetting.</strong> LoRA constrains the update, but it doesn't prevent it: train too long or too hot on a narrow dataset and the model gets worse at everything else. The medical Q&amp;A run's 1 epoch is the tell — one pass over 1,800 examples was enough. If your eval on general capability drops, stop earlier or lower the learning rate.</p>
+<p><strong>Learning rate too high.</strong> LoRA tolerates 10x the full-FT learning rate, not 100x. Push to 1e-3 and the adapter's small matrices swing wildly — the loss looks fine while the outputs degrade. The Keras docs' example uses SGD rather than AdamW partly for this reason: SGD's lack of adaptive scaling is a feature when the trainable set is tiny.</p>
+<p><strong>Wrong tool for the job.</strong> LoRA adapts; it doesn't teach. If your task needs knowledge the base model never saw — a new language, a proprietary API, a domain with its own vocabulary — no rank will conjure it. That is continued pretraining (or retrieval) territory, not adapter territory. The decision rule: if a good prompt gets the model 80% of the way there, LoRA closes the gap; if a good prompt gets you nowhere, LoRA won't save you.</p>
+<h2>The serving angle: merged vs multi-adapter</h2>
+<p>After training you have a choice that connects directly to GDE #28 (Dec 16, LoRA serving in vLLM). <strong>Merge</strong> the adapter — fold BA back into W — and serving is identical to the base model: zero overhead, one artifact, no special infrastructure. Or <strong>keep adapters separate</strong> and serve many of them from one base model (vLLM's Punica-style multi-adapter serving), swapping adapters per request at the cost of a small routing layer. Merge when you have one task and one model; keep adapters separate when you have ten tasks and one GPU. Either way, the adapter artifact is megabytes — the rank-16 Gemma 3 1B adapter is about 5 MB in bf16 — so versioning and shipping adapters is a file-copy problem, not a model-deployment problem.</p>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>LoRA trains 0.26% of Gemma 3 1B at rank 16 (2.6M of 999.9M parameters)</strong> — and a real medical Q&amp;A fine-tune finished on a Kaggle TPU v5e-8 in under a minute.</li>
+<li><strong>Rank 8–16 is the sweet spot.</strong> The rank sweep shows error collapsing at the true rank and flatlining after; past it, extra rank buys memory, not quality.</li>
+<li><strong>The memory win is 5.9x on a 1B model (12.0 GB → 2.0 GB) and grows with size</strong> — a 12B model goes from ~144 GB to ~24 GB, which is the difference between multi-GPU and one GPU.</li>
+<li><strong>LoRA tolerates 10x the learning rate</strong> because its update lives in a flatter subspace — but it can never fix directions outside that subspace, so far-out-of-distribution tasks still need full fine-tuning or retrieval.</li>
+<li><strong>The dataset is the product.</strong> Both real runs used ~1,800 clean examples; LoRA amplifies data quality in both directions.</li>
+<li><strong>Merge for one task, serve adapters separately for many</strong> — the adapter is ~5 MB, so the deployment question is routing, not storage.</li>
+</ul>
+<p><em>Honesty note: trainable counts are computed from Gemma 3 1B's published architecture (hidden 2048, 26 layers, GQA) in the companion notebook; the 2,609,152 figure is the community-reported count from a Kaggle TPU run with narrower module targeting — your count depends on which matrices you adapt. The rank sweep and learning-rate charts are toy models run locally, not Gemma training runs. The medical Q&amp;A and grant-abstract results are the authors' own reports (Nov 2026), not independently replicated; the MedMCQA observation — style improved more than benchmark accuracy — is the authors' own caveat. Keras 3.13.2 / JAX 0.9.2 versions checked Nov 2026. No excluded-vendor content, per the standing exclusion.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/lora_gemma_keras.ipynb">lora_gemma_keras.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

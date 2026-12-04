@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 3, Part 5: Bloom Filters & Probabilistic Structures | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 3, Part 5: Bloom Filters & Probabilistic Structures</h1>
+<div class="meta">2026-12-04 &middot; System design (Season 3, Part 5 — Bloom filters & probabilistic structures)</div>
+<article class="post">
+<p>Your database has a billion URLs. A user asks: "have we seen this URL before?" A hash set answers exactly — and costs <strong>50 GB</strong> of RAM. A Bloom filter answers almost exactly, is wrong 1 time in 100, and costs <strong>1.2 GB</strong>. That 42x saving is the entire idea of probabilistic data structures: trade a small, <em>quantified</em> chance of being wrong for an order of magnitude less memory — and arrange the error so it can only ever fail in the safe direction.</p>
+<p>This is Season 3, Part 5. Part 4 built the inverted index for search; this part builds the structure that sits in front of almost every database, cache, and crawler in production — the one that says "definitely not" with certainty and "probably" the rest of the time.</p>
+<h2>The ELI5 version</h2>
+<p>Imagine a bouncer with a cheat sheet: a row of light switches, all off. When a guest arrives for the first time, the bouncer runs their name through three different hash recipes, and each recipe points at one switch. He flips those three switches on.</p>
+<p>Now a stranger shows up. The bouncer runs the same three recipes on the stranger's name and checks the three switches. If any switch is off, the stranger was <em>definitely</em> never here — no guest could have left that switch off. If all three are on, the stranger <em>might</em> have been here — or three other guests might have coincidentally flipped exactly those switches. The bouncer can never wrongly turn away a real guest, but he sometimes waves in a stranger. That is a Bloom filter: <strong>false positives possible, false negatives impossible</strong>.</p>
+<p>The cheat sheet is the whole data structure: m bits and k hash functions. Burton Bloom published it in 1970, and it has been in production ever since because the trade is so good.</p>
+<h2>How it works: three formulas</h2>
+<p>Insert x: set bits h1(x), h2(x), …, hk(x) to 1. Query x: if all k bits are 1, answer "maybe"; if any is 0, answer "definitely not". That's it — there is no delete, no iteration, no stored keys. The filter never holds a single element; it holds a <em>shadow</em> of the set.</p>
+<p><img alt="A Bloom filter is a bit array plus k hash functions. Inserting 'cassandra' sets 3 bits; querying 'postgres' hits 3 set bits by coincidence (false positive); querying 'sqlite' finds an unset bit (definitely not)." src="assets/bloom_anatomy.png" /></p>
+<p>The false-positive rate follows from one probability. After inserting n elements with k hashes into m bits, the chance a given bit is still 0 is (1 − 1/m)^(kn) ≈ e^(−kn/m). A false positive needs all k of a stranger's bits to be 1, so:</p>
+<p><strong>p ≈ (1 − e^(−kn/m))^k</strong></p>
+<p>Two derived formulas do all practical sizing. The optimal number of hashes for a fixed bits-per-element is <strong>k = (m/n) · ln 2 ≈ 0.693 · (m/n)</strong> — and at that optimum exactly half the bits are set, which is the filter's sweet spot. Substituting back gives the cleanest form in the field:</p>
+<p><strong>p ≈ 0.6185^(m/n)</strong></p>
+<p>Read it as: every extra bit per element multiplies the false-positive rate by 0.6185. Or in the form you size with: <strong>each +4.8 bits per element divides false positives by 10</strong>. The notebook measures all of this on a real filter: 100,000 keys at a 1% design point (m = 958,505 bits, k = 7) came back with <strong>measured FPR 1.00% against a formula prediction of 1.00%, zero false negatives, and the array 51.8% full</strong> — the theory is not approximate here, it's exact to measurement.</p>
+<p><img alt="False-positive rate vs bits per element: the formula curve p = 0.6185^(m/n) with measured points at 10% (4.8 bits), 1% (9.6 bits), 0.1% (14.4 bits). Every +4.8 bits divides false positives by 10." src="assets/bloom_fpr_curve.png" /></p>
+<h2>The sizing table you actually use</h2>
+<p>Design runs backwards from the target rate. Pick p, compute bits per element m/n = −ln(p) / (ln 2)², round k = (m/n) ln 2 to the nearest integer (the curve is flat near the optimum, so being one off costs almost nothing):</p>
+<table>
+<thead>
+<tr>
+<th>Target FPR</th>
+<th>Bits per element</th>
+<th>Optimal k</th>
+<th>1M keys</th>
+<th>1B keys</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>10%</td>
+<td>4.79</td>
+<td>3</td>
+<td>0.60 MB</td>
+<td>0.60 GB</td>
+</tr>
+<tr>
+<td>1%</td>
+<td>9.59</td>
+<td>7</td>
+<td>1.20 MB</td>
+<td>1.20 GB</td>
+</tr>
+<tr>
+<td>0.1%</td>
+<td>14.38</td>
+<td>10</td>
+<td>1.80 MB</td>
+<td>1.80 GB</td>
+</tr>
+<tr>
+<td>0.01%</td>
+<td>19.17</td>
+<td>13</td>
+<td>2.40 MB</td>
+<td>2.40 GB</td>
+</tr>
+<tr>
+<td>0.001%</td>
+<td>23.96</td>
+<td>17</td>
+<td>3.00 MB</td>
+<td>3.00 GB</td>
+</tr>
+</tbody>
+</table>
+<p>Two things to internalize. First, the cost of certainty is logarithmic: going from 1% to 0.001% false positives costs 14 extra bits per key, not 1,000x the memory. Second, the filter's size depends only on <em>how many</em> elements you insert, never on <em>how big</em> they are — a billion 50-byte URLs and a billion 5 KB documents cost the same 1.2 GB at 1%. That is why the structure shows up wherever keys are big and counts are huge.</p>
+<p><img alt="Memory for 1 billion keys averaging 50 bytes each: hash set 50.0 GB, Bloom filter at 1% FPR 1.2 GB, at 0.1% 1.8 GB, at 0.01% 2.4 GB. The 1% filter is 42x smaller." src="assets/bloom_memory.png" /></p>
+<h2>Where it lives in production</h2>
+<p><strong>Databases — the SSTable skip.</strong> This is the canonical deployment, and the numbers are the reason. Cassandra, Bigtable, and ScyllaDB keep one Bloom filter per SSTable on disk. A read for a key that lives in exactly one of 100 SSTables would otherwise touch all 100; with a 1% filter it touches 1 + 99 × 0.01 ≈ <strong>2 SSTables — 50x fewer disk reads</strong>. The 1% of reads that check a wrong SSTable cost one wasted seek; the 99% that skip 99 SSTables are the whole point. LSM-tree engines (RocksDB, LevelDB) do the same per SSTable, and Parquet row-group filters do the same per row group.</p>
+<p><strong>Browsers — Safe Browsing.</strong> Chrome keeps a local Bloom filter of known-malicious URLs (tens of megabytes, updated regularly). Every navigation checks the filter locally: a miss means safe with certainty and no network call; a hit means "maybe" and only then does Chrome ask Google's servers. The filter turns a privacy-sensitive lookup on every page load into a local bit test.</p>
+<p><strong>Crawlers and caches.</strong> A web crawler with a billion-URL frontier keeps the seen-set as a Bloom filter instead of a hash set — 50 GB vs 1.2 GB, same decision. CDNs and caches use them to avoid asking a backend for keys that were never stored. Apache Spark uses Bloom filters in broadcast joins to skip shuffling rows that can't match.</p>
+<p><strong>The pattern to recognize:</strong> a Bloom filter belongs anywhere the question is "have we seen this before?" and the cost of a <em>wrong yes</em> is one wasted lookup, while the cost of a <em>wrong no</em> would be catastrophic. If a wrong no is acceptable too, you don't need the asymmetry — and if a wrong yes is expensive (say, it triggers a $10 API call), you size the filter tighter or don't use one.</p>
+<h2>Why it breaks: four failure modes</h2>
+<p><strong>Overfill.</strong> A Bloom filter is sized for a specific n, and the false-positive rate explodes past it. The notebook measures it on the same 1%-designed filter: at design capacity the rate is 1%; at 1.5x capacity it's 5.7%; at 2x it's 16%; at 3x it's <strong>43%</strong> — nearly half of all absent-key lookups returning "maybe". The filter doesn't degrade gracefully; it degrades exponentially, because every extra key sets k more bits and the fill ratio climbs toward 1. The fix is sizing for the <em>maximum</em> n, not the average — or rebuilding the filter when the count grows.</p>
+<p><img alt="False-positive rate vs load factor: 1.0% at design capacity, 5.7% at 1.5x, 16% at 2x, 43% at 3x. Overshoot capacity and the rate explodes." src="assets/bloom_overfill.png" /></p>
+<p><strong>No deletes.</strong> Setting a bit to 0 might un-insert other elements that share it, so plain Bloom filters can't delete at all. The fixes are well known: a <strong>counting Bloom filter</strong> replaces each bit with a small counter (typically 4 bits) so deletes decrement instead of clearing — at 4x the memory; or a <strong>Cuckoo filter</strong> (Fan et al., 2014), which stores short fingerprints in cuckoo-hash buckets, supports deletion, and beats Bloom on space for false-positive rates below ~3%. If your set churns, pick one of those from the start — retrofitting deletion onto a plain filter is how you get silent corruption.</p>
+<p><strong>Hash quality.</strong> The formulas assume uniform, independent hashes. A weak hash (or an attacker who knows your hash function and crafts colliding inputs) breaks the independence assumption and the measured rate drifts far above the formula. Production filters use a strong hash or double-hashing from one good hash; if the input is adversarial — user-controlled keys — treat the hash choice as a security decision, not a performance one.</p>
+<p><strong>The wrong n, or the wrong question.</strong> Size for the n you'll actually reach, including growth, and remember what the filter <em>can't</em> answer: it can't list members, count them, or return the element — it's a membership test only. Teams that reach for a Bloom filter when they need a set usually discover this the week they need to iterate. HyperLogLog counts distinct elements; Count-Min Sketch counts frequencies; a Bloom filter answers one question, and answers it well.</p>
+<h2>The family: three structures, three questions</h2>
+<p>Bloom filters are the middle child of the probabilistic family, and the interview answer is knowing which sibling answers which question:</p>
+<table>
+<thead>
+<tr>
+<th>Structure</th>
+<th>Question</th>
+<th>Memory for 1B items</th>
+<th>Error</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Bloom filter</td>
+<td>Is x in the set?</td>
+<td>~1.2 GB at 1% FPR</td>
+<td>False positives only</td>
+</tr>
+<tr>
+<td>HyperLogLog</td>
+<td>How many distinct items?</td>
+<td>~12 KB</td>
+<td>±0.8% standard error</td>
+</tr>
+<tr>
+<td>Count-Min Sketch</td>
+<td>How many times did x appear?</td>
+<td>~MBs, tunable</td>
+<td>Overestimates only</td>
+</tr>
+</tbody>
+</table>
+<p>All three share the same deal — fixed tiny memory, quantified error, never a false negative in the direction that matters — and all three show up in the same systems: HyperLogLog behind Redis's <code>PFCOUNT</code> and BigQuery's <code>APPROX_COUNT_DISTINCT</code>, Count-Min Sketch behind heavy-hitter detection in stream processors, Bloom filters in front of the disk.</p>
+<h2>The interview angle</h2>
+<p>"Design a URL shortener" or "design a web crawler" are the classic Bloom filter prompts, and the strong answer starts with the arithmetic, not the structure. A billion URLs at 50 bytes is 50 GB as a hash set — too big to hold, and the interviewer knows it. The Bloom filter at 1% is 1.2 GB, and the follow-up writes itself: what does the 1% cost you? One wasted disk read in a hundred, or one redundant crawl fetch in a hundred — and what do you do when the crawler's seen-set grows past the design capacity? (Rebuild with a bigger m, or size for the max from the start.) The separators: deriving k = (m/n) ln 2 instead of reciting it, naming the no-delete limitation unprompted, and reaching for a Cuckoo filter when the interviewer adds deletion to the requirements.</p>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>A Bloom filter trades a quantified false-positive rate for 42x less memory</strong>: 1 billion keys at 1% FPR cost 1.2 GB, not 50 GB — and the size depends only on count, never on key size.</li>
+<li><strong>The whole design is three formulas</strong>: p ≈ (1 − e^(−kn/m))^k, k_opt = (m/n) ln 2, and p ≈ 0.6185^(m/n) — every +4.8 bits per element buys a 10x lower rate.</li>
+<li><strong>The asymmetry is the point</strong>: false positives possible, false negatives impossible. It belongs wherever a wrong "yes" costs one wasted lookup and a wrong "no" would be catastrophic.</li>
+<li><strong>In production it sits in front of disk</strong>: Cassandra/Bigtable SSTable filters turn 100 disk reads into ~2; Chrome Safe Browsing turns a network call into a local bit test.</li>
+<li><strong>It breaks by overfill, not by age</strong>: 1% FPR at design capacity becomes 43% at 3x capacity — size for the maximum n, and pick a counting Bloom or Cuckoo filter if the set needs deletes.</li>
+</ul>
+<p><em>Follow for the next part — Season 3, Part 6 is data lakes vs warehouses vs lakehouses, and Part 7 follows a request across 50 services with distributed tracing. More on dev.to: <a href="https://dev.to/danielsamfdo">@danielsamfdo</a>.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/bloom_filters.ipynb">bloom_filters.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
