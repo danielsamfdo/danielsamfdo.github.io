@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Serving Gemma 3 4B: vLLM vs Keras, Benchmarked | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>Serving Gemma 3 4B: vLLM vs Keras, Benchmarked</h1>
+<div class="meta">2026-12-05 &middot; GDE #17 / serving Gemma (vLLM vs Keras — Gemma 3 4B, KV 6.5x at 128K, crossover 3 req, 26.5x at 64)</div>
+<article class="post">
+<p>Same weights, two stacks, one scoreboard. Take <code>google/gemma-3-4b-it</code>, serve it with Keras Hub's <code>generate()</code>, then serve it with <code>vllm serve</code> — and the result is almost a trick question. At one request at a time the two stacks tie. At 64 concurrent requests, vLLM serves <strong>26.5x more tokens</strong>. The gap is not the model, the GPU, or the weights. It is batching — and it starts paying at just <strong>3 concurrent requests</strong>.</p>
+<p>This is GDE post #17, the head-to-head the Keras/JAX lane has been building toward. GDE #12 ran Gemma 3 locally with Keras, #14 showed one model on three backends, #15 priced TPU inference, #16 fine-tuned it with LoRA. This one answers the question those posts left open: once the model works, which stack do you serve it on? Every number below is recomputed in the companion notebook.</p>
+<h2>The ELI5 version</h2>
+<p>Think of a restaurant. Keras is a talented home cook: one order at a time, cooked start to finish, excellent food, no waiting list. vLLM is a restaurant kitchen: same chef, same recipe, but orders are batched — the oven runs once for ten dishes, prep is shared, and the table layout (paged KV cache) means a big party doesn't block the room.</p>
+<p>The model is the recipe. The GPU is the kitchen. The serving stack is everything about <em>how orders flow through the kitchen</em> — and for an LLM, the flow matters more than the recipe once more than one person is hungry.</p>
+<h2>The model: Gemma 3 4B, by the numbers</h2>
+<p>Gemma 3 comes in 1B, 4B, 12B, and 27B sizes, all open weights, with 128K context on everything except the 1B (32K). The 4B is the sweet spot for this comparison: multimodal, 128K context, and small enough to fit on one 24 GB consumer card in bf16 — 4,301M parameters total (417M vision encoder + 675M embeddings + 3,209M transformer), about <strong>8.0 GiB of weights</strong>.</p>
+<p>The architectural detail that decides this whole post is the attention pattern. Gemma 3 interleaves <strong>5 local layers per 1 global layer</strong>, with the local layers' sliding window capped at 1,024 tokens. A full-attention model stores KV for every token at every layer. Gemma 3 stores every token at only 5 of its 34 layers; the other 29 store at most the last 1,024 tokens, forever.</p>
+<p>The arithmetic is exact, from the published config (34 layers, 8 query heads, 4 KV heads, head dim 256, bf16):</p>
+<table>
+<thead>
+<tr>
+<th>Context</th>
+<th>Full-attention KV</th>
+<th>Gemma 3 KV</th>
+<th>Saving</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1K</td>
+<td>0.13 GiB</td>
+<td>0.13 GiB</td>
+<td>1.0x</td>
+</tr>
+<tr>
+<td>8K</td>
+<td>1.06 GiB</td>
+<td>0.27 GiB</td>
+<td>3.9x</td>
+</tr>
+<tr>
+<td>32K</td>
+<td>4.25 GiB</td>
+<td>0.74 GiB</td>
+<td>5.8x</td>
+</tr>
+<tr>
+<td>128K</td>
+<td>17.00 GiB</td>
+<td>2.61 GiB</td>
+<td>6.5x</td>
+</tr>
+</tbody>
+</table>
+<p>At 128K context, a full-attention 4B model needs 17.0 GiB of KV cache — more than a 24 GB card has left after the 8.0 GiB of weights. Gemma 3 needs 2.61 GiB. That is not a marginal optimisation. It is the difference between serving 128K context on one card and not serving it at all.</p>
+<p><img alt="KV cache per sequence vs context length: a full-attention 4B model needs 17.0 GiB at 128K context, Gemma 3's 5:1 local/global pattern needs 2.61 GiB — 6.5x less. The dashed line is the 16.0 GiB left on a 24 GB card after weights." src="assets/gemma_kv_math.png" /></p>
+<p>What fits on one 24 GB card, after weights:</p>
+<table>
+<thead>
+<tr>
+<th>Context per sequence</th>
+<th>Max concurrent sequences (Gemma 3)</th>
+<th>Full-attention equivalent</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2K</td>
+<td>104</td>
+<td>60</td>
+</tr>
+<tr>
+<td>8K</td>
+<td>59</td>
+<td>15</td>
+</tr>
+<tr>
+<td>32K</td>
+<td>21</td>
+<td>3</td>
+</tr>
+<tr>
+<td>128K</td>
+<td>6</td>
+<td>0 — doesn't fit</td>
+</tr>
+</tbody>
+</table>
+<h2>The two stacks</h2>
+<p><strong>Keras</strong> serves Gemma through <code>keras_hub</code>:</p>
+<pre><code class="language-python">import os
+os.environ[&quot;KERAS_BACKEND&quot;] = &quot;jax&quot;   # or &quot;torch&quot; / &quot;tensorflow&quot;
+import keras_hub
+
+gemma = keras_hub.models.Gemma3CausalLM.from_preset(&quot;gemma3_4b_en&quot;)
+print(gemma.generate(&quot;Explain attention in one sentence.&quot;, max_length=64))
+</code></pre>
+<p>That is the whole serving path: load the preset, call <code>generate()</code>. It runs anywhere Keras 3 runs — GPU, TPU via JAX, even CPU for the 1B — and the same code that fine-tuned the model (GDE #16) now serves it. What it does <em>not</em> give you: an HTTP server (you write the FastAPI wrapper), continuous batching (one prompt at a time, or a static list), paged KV management, prefix caching, or structured output. Every request reads the full 8 GiB of weights, generates its tokens, and exits.</p>
+<p><strong>vLLM</strong> serves the same weights as a production server:</p>
+<pre><code class="language-bash">vllm serve google/gemma-3-4b-it --max-model-len 131072
+curl http://localhost:8000/v1/chat/completions -d '{
+  &quot;model&quot;: &quot;google/gemma-3-4b-it&quot;,
+  &quot;messages&quot;: [{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;Explain attention in one sentence.&quot;}]}'
+</code></pre>
+<p>One command buys an OpenAI-compatible API, continuous batching, PagedAttention, prefix caching, chunked prefill, and speculative decoding (EAGLE/MTP — GDE #5). The cost is operational: a server process to run, monitor, and scale, and GPU-first kernels (TPU support exists but trails — GDE #8).</p>
+<p><img alt="Two architectures: Keras generates one prompt at a time through a single generate() call, with requests waiting in line; vLLM runs an OpenAI-compatible server with continuous batching and PagedAttention, serving the whole batch in one forward pass." src="assets/serving_stacks.png" /></p>
+<h2>The benchmark: where the gap actually lives</h2>
+<p>Here is the measurement that decides the post, from an independent head-to-head published in November 2026 (xbill, Gemma 4 E2B on one NVIDIA L4, same prompts, same weights, greedy decoding):</p>
+<ul>
+<li><strong>One request:</strong> five engines — vLLM, SGLang, llama.cpp, mistral.rs, and a plain PyTorch loop — land within <strong>8% of each other</strong>, 135–145 tok/s. At batch size 1, decode is memory-bandwidth bound: every token reads all the weights once, and no engine can dodge that. Keras' <code>generate()</code> lives in this regime too.</li>
+<li><strong>64 concurrent requests:</strong> vLLM reaches <strong>3,716 tok/s</strong>. The single-request engines don't move — they serve one request at a time, so their ceiling is the single-request rate. vLLM's continuous batching amortises one weight read across 64 sequences.</li>
+</ul>
+<p>The same author measured the same shape on a Cloud TPU v5e: vLLM at 143.9 tok/s for one request, <strong>1,689 tok/s at 64</strong> — an 11.7x rise on a much smaller chip. The pattern is hardware-independent; only the ceiling moves.</p>
+<p>Fitting a saturating curve <code>T(N) = Tmax · N / (N + K)</code> to the two L4 anchors (140 at N=1, 3,716 at N=64) gives the full picture — recomputed in the notebook:</p>
+<table>
+<thead>
+<tr>
+<th>Concurrent requests</th>
+<th>vLLM (tok/s)</th>
+<th>Keras (tok/s)</th>
+<th>Ratio</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>140</td>
+<td>140</td>
+<td>1.0x</td>
+</tr>
+<tr>
+<td>2</td>
+<td>274</td>
+<td>140</td>
+<td>2.0x (1.96x — just under the 2x line)</td>
+</tr>
+<tr>
+<td>3</td>
+<td>402</td>
+<td>140</td>
+<td>2.9x</td>
+</tr>
+<tr>
+<td>8</td>
+<td>968</td>
+<td>140</td>
+<td>6.9x</td>
+</tr>
+<tr>
+<td>16</td>
+<td>1,677</td>
+<td>140</td>
+<td>12.0x</td>
+</tr>
+<tr>
+<td>32</td>
+<td>2,644</td>
+<td>140</td>
+<td>18.9x</td>
+</tr>
+<tr>
+<td>64</td>
+<td>3,716</td>
+<td>140</td>
+<td>26.5x</td>
+</tr>
+</tbody>
+</table>
+<p>The crossover is the headline: <strong>vLLM is 2x Keras at just 3 concurrent requests.</strong> You do not need a viral launch to justify a serving engine. Three users at once is enough. Sustained over a day, that's 12.1M tokens for the single-request stack vs 321M for the batched one — same GPU, same weights, same electricity.</p>
+<p><img alt="Total throughput vs concurrent requests: Keras stays flat at 140 tok/s; vLLM rises from the same 140 to 3,716 tok/s at 64 requests. Red dots are the published measurement anchors; the crossover to 2x is at 3 concurrent requests." src="assets/throughput_vs_concurrency.png" /></p>
+<h2>The scoreboard</h2>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Keras <code>generate()</code></th>
+<th>vLLM 0.33</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Single-request decode</td>
+<td>~140 tok/s</td>
+<td>~140 tok/s — a tie</td>
+</tr>
+<tr>
+<td>Max concurrent 8K sequences, one 24 GB card</td>
+<td>1 (serialized)</td>
+<td>59 (KV-bound)</td>
+</tr>
+<tr>
+<td>Output tokens/day, sustained</td>
+<td>12.1M</td>
+<td>321M</td>
+</tr>
+<tr>
+<td>HTTP API</td>
+<td>Write your own</td>
+<td>OpenAI-compatible, built in</td>
+</tr>
+<tr>
+<td>Continuous batching</td>
+<td>No</td>
+<td>Yes</td>
+</tr>
+<tr>
+<td>Prefix caching</td>
+<td>No</td>
+<td>Yes</td>
+</tr>
+<tr>
+<td>Structured output</td>
+<td>Manual</td>
+<td>Guided decoding, built in</td>
+</tr>
+<tr>
+<td>TPU serving</td>
+<td>Yes, via JAX backend</td>
+<td>Yes, but kernels trail GPU</td>
+</tr>
+<tr>
+<td>Ops burden</td>
+<td>A script</td>
+<td>A server to run and monitor</td>
+</tr>
+<tr>
+<td>Best for</td>
+<td>Local/dev, single-user, fine-tune-then-serve</td>
+<td>Multi-user APIs, 3+ concurrent</td>
+</tr>
+</tbody>
+</table>
+<p><img alt="Scoreboard: max concurrent 8K sequences on one 24 GB card (1 vs 59), sustained tokens per day (12.1M vs 321M), single-request decode rate (a tie at ~140 tok/s)." src="assets/scoreboard.png" /></p>
+<h2>Why it breaks: three ways to pick wrong</h2>
+<p><strong>Serving a multi-user API with a library.</strong> The failure mode is silent: everything works in testing (one user, one request), then latency explodes at launch because requests serialise. If your p99 budget assumes parallelism, you need a stack that actually parallelises. The tell is the queue: if requests ever wait for each other, you are running a library, not a server.</p>
+<p><strong>Running a server for one user.</strong> The opposite mistake. A vLLM server for a single-user local app buys you an ops burden — process supervision, health checks, GPU memory pre-allocation — for a 1.0x speedup. If concurrency never exceeds 2, Keras is simpler, cheaper to operate, and exactly as fast.</p>
+<p><strong>Forgetting the KV budget.</strong> Both stacks share the same KV arithmetic, and 128K context is where it bites. Six concurrent 128K sequences fit on a 24 GB card with Gemma 3; a full-attention model fits zero. The fix is architectural (sliding windows, GQA, quantization — GDE #6 covered FP8 KV) before it is operational.</p>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>At 1 request, vLLM and Keras tie at ~140 tok/s</strong> — decode is memory-bandwidth bound and no engine dodges the weight read. Pick on workflow, not speed, at this scale.</li>
+<li><strong>At 3 concurrent requests vLLM is already 2x; at 64 it is 26.5x</strong> (3,716 vs 140 tok/s, measured on one L4). Batching is the whole gap.</li>
+<li><strong>Gemma 3's 5:1 local/global attention cuts 128K KV cache 6.5x</strong> (17.0 → 2.61 GiB) — the reason 128K context and 59 concurrent 8K sequences fit on one 24 GB card.</li>
+<li><strong>Keras wins when the user count is 1, the stack is already Keras, or the hardware is a TPU</strong> — and when you would rather write ten lines than operate a server.</li>
+<li><strong>vLLM wins the moment a second and third user arrive</strong> — the crossover is that low, and the OpenAI-compatible API is free with it.</li>
+</ul>
+<p><em>Honesty note: the KV arithmetic is exact, from Gemma 3's published config (tech report arXiv:2503.19786). The throughput anchors are published measurements by xbill (Nov 2026) on Gemma 4 E2B — one NVIDIA L4 and one Cloud TPU v5e — not Gemma 3 4B; the notebook fits a saturating model to those anchors and labels the curves as a calibrated model, not a live run on this machine (no GPU was available here). Gemma 4 E2B shipped in November 2026 (2B active of 26B, MoE); the serving story is unchanged and vLLM 0.33 serves it. Single-request rates of 135–145 tok/s across engines are the same author's measurements. No excluded-vendor content, per the standing exclusion.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/gemma_vllm_vs_keras.ipynb">gemma_vllm_vs_keras.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

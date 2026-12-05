@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 3, Part 6: Data Lakes vs Warehouses vs Lakehouses | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 3, Part 6: Data Lakes vs Warehouses vs Lakehouses</h1>
+<div class="meta">2026-12-05 &middot; System design (Season 3, Part 6 — data lakes vs warehouses vs lakehouses)</div>
+<article class="post">
+<p>The most repeated claim in data architecture is wrong, and it's wrong by a factor of ten. "Object storage is 10–50x cheaper than warehouse storage" — check the list prices, December 2026, US East: S3 Standard is <strong>$23.55 per TB per month</strong>. Snowflake storage is <strong>$23.00 per TB per month</strong>. Per stored terabyte, they tie. The lakehouse does not win on storage prices. It wins because it deletes the second copy of your data — and because the copy was never just a storage bill. It was staleness, disagreement, and torn reads, all billed separately.</p>
+<p>Season 3 is "Data in Motion &amp; at Rest". Part 1 covered message-queue delivery semantics, Part 2 stream windows and watermarks, Part 3 event sourcing and CQRS, Part 4 inverted indexes, Part 5 Bloom filters. This part is the storage layer those systems sit on: where the truth lives, what it costs, and how it breaks. The benchmark hook is cost arithmetic with verified list prices — every number below is recomputed in the companion notebook.</p>
+<h2>The ELI5 version</h2>
+<p>A <strong>data warehouse</strong> is a library with a card catalog. Every book is shelved, labeled, and indexed; you can find anything in seconds. The catch: the library only accepts books (structured tables), and shelf space is priced like prime real estate.</p>
+<p>A <strong>data lake</strong> is a warehouse full of unsorted boxes. Anything fits — books, photos, loose papers, video tapes — and the rent is cheap. The catch: finding anything means opening boxes, and if someone is mid-way through relabeling a box, you might read half the old label and half the new one.</p>
+<p>A <strong>data lakehouse</strong> is the boxes <em>plus</em> a catalog taped to each box. The boxes stay cheap and open; the catalog gives you transactions, schema enforcement, and time travel. The trick that makes it possible is the <strong>open table format</strong> — Iceberg, Delta Lake, or Hudi — a metadata layer that turns a pile of files into a table without moving the files.</p>
+<h2>The three, side by side</h2>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Warehouse</th>
+<th>Lake</th>
+<th>Lakehouse</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Storage</td>
+<td>Proprietary format, coupled to compute</td>
+<td>Open files on object storage</td>
+<td>Open files (Parquet) on object storage</td>
+</tr>
+<tr>
+<td>Cost per stored TB/month</td>
+<td>$23 (Snowflake, after compression)</td>
+<td>$23.55 (S3 Standard)</td>
+<td>$23.55 — same object storage</td>
+</tr>
+<tr>
+<td>ACID transactions</td>
+<td>Yes</td>
+<td>No</td>
+<td>Yes, via the table format</td>
+</tr>
+<tr>
+<td>Schema</td>
+<td>Enforced on write</td>
+<td>On read, or not at all</td>
+<td>Enforced on write, with evolution</td>
+</tr>
+<tr>
+<td>Query speed</td>
+<td>Fastest for SQL</td>
+<td>Slow — full scans</td>
+<td>Near-warehouse with pruning + compaction</td>
+</tr>
+<tr>
+<td>ML workloads</td>
+<td>Poor — export the data first</td>
+<td>Native — raw files</td>
+<td>Native — same files, two engines</td>
+</tr>
+<tr>
+<td>Data types</td>
+<td>Structured only</td>
+<td>Any</td>
+<td>Any</td>
+</tr>
+<tr>
+<td>Lock-in</td>
+<td>High (vendor format)</td>
+<td>Low (open files)</td>
+<td>Low (open formats)</td>
+</tr>
+</tbody>
+</table>
+<p><img alt="Three architectures: the warehouse (structured tables, fast SQL, expensive), the lake (any file, cheap, no guarantees), and the lakehouse (open Parquet files plus a transaction log — warehouse reliability on lake storage)." src="assets/lakehouse_anatomy.png" /></p>
+<h2>The cost arithmetic, honestly</h2>
+<p>The naive pitch says object storage is 10x cheaper. The real math says the two-tier architecture's storage bill is exactly 2x the lakehouse's, at every scale — because it stores everything twice:</p>
+<table>
+<thead>
+<tr>
+<th>Raw data</th>
+<th>Two-tier storage/month</th>
+<th>Lakehouse storage/month</th>
+<th>Saving</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>10 TB</td>
+<td>$93</td>
+<td>$47</td>
+<td>49%</td>
+</tr>
+<tr>
+<td>100 TB</td>
+<td>$931</td>
+<td>$471</td>
+<td>49%</td>
+</tr>
+<tr>
+<td>1,000 TB</td>
+<td>$9,310</td>
+<td>$4,710</td>
+<td>49%</td>
+</tr>
+</tbody>
+</table>
+<p>Assumptions, stated plainly: 5x Parquet compression (conservative; columnar data typically lands 5–10x vs raw JSON/CSV), one lake copy plus one warehouse copy in the two-tier case, one copy in the lakehouse case. The 49% is not "object storage is cheaper" — it's "you stopped paying for the copy." Tiering is the second lever, and it's real: cold data on Standard-IA is $12.80/TB-month, and Deep Archive is ~$1.01/TB-month — 100 TB of raw data's cold copy costs $20 a month, not $471.</p>
+<p><img alt="Monthly storage cost vs raw data volume: the two-tier architecture pays for two copies at every scale, the lakehouse for one — a 49% saving that is structural, not a price difference." src="assets/lakehouse_cost.png" /></p>
+<p>Compute is where the meters actually diverge. BigQuery on-demand charges <strong>$6.25 per TiB scanned</strong>, first TiB free each month. Snowflake charges <strong>$2 per credit</strong> on Standard, with an XS warehouse burning 1 credit an hour. So:</p>
+<ul>
+<li>One unpartitioned <code>SELECT *</code> over a 4 TiB fact table costs <strong>$25 every time an analyst runs it</strong>. The table size doesn't matter; the scan does. Adding a <code>LIMIT</code> doesn't help — BigQuery bills the columns selected, not the rows returned.</li>
+<li>Thirty full scans of a 10 TiB table in a month cost <strong>$1,868.75</strong>. The same thirty queries with 90% partition pruning scan 30 TiB and cost <strong>$181.25 — 10.3x less, same answers</strong>. Partitioning is not a performance tweak; it is the billing model.</li>
+<li>A Snowflake XS warehouse running 200 active hours a month costs a flat <strong>$400</strong>. BigQuery breaks even against it at <strong>65 TiB scanned per month</strong>. Below that, on-demand wins; above it, reserved capacity wins. That crossover — not a vendor slogan — is how you pick.</li>
+</ul>
+<p><img alt="Monthly compute cost vs TiB scanned: BigQuery on-demand climbs at $6.25/TiB while a Snowflake XS warehouse is flat at $400 for 200 hours; 90% partition pruning cuts the on-demand bill 10.3x." src="assets/lakehouse_scan.png" /></p>
+<h2>How it breaks: staleness, torn reads, and the small-file tax</h2>
+<p><strong>Staleness.</strong> A two-tier pipeline copies lake → warehouse on an ETL schedule, and the schedule is a staleness guarantee. With hourly ETL, a dashboard read at a random time sees data that is Uniform(0, 60) minutes old: <strong>mean 30 minutes, and half of all reads are more than 30 minutes stale</strong>. Worse, the ML feature store reads the lake while the dashboard reads the warehouse — same question, two answers, and both are "correct" against their own copy. Micro-batching to 15 minutes halves the mean to 7.5 minutes and quadruples the ETL runs; it never reaches zero, because the copy is the problem, not the schedule. The lakehouse removes the copy, so a commit is visible to every reader in seconds.</p>
+<p><strong>Torn reads.</strong> A lake stores a table as many Parquet files, and rewriting a table means replacing those files one by one. A reader arriving mid-rewrite sees a mix of old and new files — a torn table, with no error and no warning. Toy model, recomputed in the notebook: reads arrive at rate λ, a rewrite takes w seconds, so P(a read overlaps a rewrite) = 1 − e^(−λw). A 2-second rewrite with one read every 5 seconds gives a <strong>33% chance</strong> that any given read sees a torn table. The table format fixes this with an atomic metadata commit: readers see the old snapshot or the new one, never a mix. This is the single most important thing Iceberg, Delta Lake, and Hudi buy you — not performance, correctness.</p>
+<p><strong>The small-file tax.</strong> The lakehouse's maintenance bill replaces the ETL bill. Ingest thousands of tiny files and every query pays to list and open every file; planning time grows with file count, not data size. Compaction — rewriting many small files into few large ones — is the recurring chore, and skipping it is how a lakehouse quietly becomes the slow lake it replaced. Budget for compaction the way you used to budget for ETL.</p>
+<p><img alt="Left: staleness under hourly ETL is uniform from 0 to 60 minutes (mean 30) while a lakehouse commit is visible in seconds. Right: the probability a reader sees a torn table grows with rewrite duration — 33% for a 2-second rewrite at one read per 5 seconds." src="assets/lakehouse_staleness.png" /></p>
+<h2>Iceberg vs Delta Lake vs Hudi: the format war is over</h2>
+<p>Three formats, one job — the transaction log on top of Parquet:</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Apache Iceberg</th>
+<th>Delta Lake</th>
+<th>Apache Hudi</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Origin</td>
+<td>Netflix → Apache</td>
+<td>Databricks, open-sourced 2019</td>
+<td>Uber → Apache</td>
+</tr>
+<tr>
+<td>Engine support</td>
+<td>Widest — designed engine-agnostic</td>
+<td>Best on Databricks/Spark; UniForm bridges the rest</td>
+<td>Spark + Flink, streaming-first</td>
+</tr>
+<tr>
+<td>Best for</td>
+<td>Multi-engine shops</td>
+<td>Databricks shops</td>
+<td>Heavy upserts / streaming ingest</td>
+</tr>
+<tr>
+<td>2026 position</td>
+<td>The default standard</td>
+<td>The Databricks choice</td>
+<td>The streaming specialist</td>
+</tr>
+</tbody>
+</table>
+<p>Iceberg won the standard war: every major vendor reads it now, Databricks acquired Tabular (Iceberg's founders) in 2024, and Snowflake and BigQuery both support Iceberg tables natively. The decision rule is simple: Databricks shop, Delta Lake; multiple engines, Iceberg; streaming upserts, Hudi; unsure, Iceberg — it has the broadest engine support and the most active community. The formats are converging anyway (Delta's UniForm reads as Iceberg), so the format choice matters less than it did two years ago. The architecture choice matters more.</p>
+<h2>The interview angle</h2>
+<p>"Design a data platform for a company with 100 TB of event data" is the classic prompt, and the strong answer starts with the arithmetic, not the vendor. One copy vs two (49% of the storage bill), scan-based vs capacity-based compute (the 65 TiB/month crossover), staleness as a function of the ETL interval (mean = interval/2), and torn reads as a function of rewrite time. The separators: correcting the "10x cheaper object storage" claim with the actual list prices, naming the small-file tax unprompted, and reaching for the warehouse anyway when the data is small and the team is analysts — the lakehouse is the right <em>default</em> for new platforms in 2026, not the right answer for every team.</p>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>Object storage is not 10x cheaper than warehouse storage — $23.55 vs $23.00 per TB-month, they tie.</strong> The lakehouse saves 49% of the storage bill by deleting the second copy, not by finding cheaper bytes.</li>
+<li><strong>On-demand compute punishes wide scans, not big tables</strong>: 30 full scans of a 10 TiB table cost $1,868.75 on BigQuery; 90% partition pruning cuts it to $181.25. The Snowflake XS break-even is 65 TiB scanned per month.</li>
+<li><strong>Two copies disagree by construction</strong>: hourly ETL means mean 30-minute staleness and a 50% chance any read is more than 30 minutes old; the lakehouse's single commit is visible to every reader in seconds.</li>
+<li><strong>A bare lake has no transactions, so a 2-second rewrite gives a 33% chance of a torn read</strong> — Iceberg, Delta Lake, and Hudi fix this with one atomic metadata commit.</li>
+<li><strong>Iceberg is the default format in 2026</strong> (widest engine support, Tabular acquired by Databricks in 2024); Delta Lake for Databricks shops, Hudi for streaming upserts — and a warehouse is still the right call when the data is small and the team is analysts.</li>
+</ul>
+<p><em>Honesty note: all prices are published list prices checked December 2026 (AWS S3, Snowflake Service Consumption Table, Google BigQuery pricing; us-east-1/us-central1) and will change — the vendor page is the final word. The TCO and scan-cost figures are arithmetic on those list prices in the companion notebook, not a measured deployment; Parquet compression is modelled at a conservative 5x. The query-time figures cited for point lookups and filtered scans are vendor/analyst-reported, not independently measured. The torn-read probabilities are a toy Poisson model, labelled as such. No excluded-vendor content, per the standing exclusion.</em></p>
+<p><em>Follow for the next part — Season 3, Part 7 follows a request across 50 services with distributed tracing. More on dev.to: <a href="https://dev.to/danielsamfdo">@danielsamfdo</a>.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/lakehouse_tco.ipynb">lakehouse_tco.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
