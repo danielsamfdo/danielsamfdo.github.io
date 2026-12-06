@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 3, Part 7: Distributed Tracing: Following a Request Across 50 Services | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 3, Part 7: Distributed Tracing: Following a Request Across 50 Services</h1>
+<div class="meta">2026-12-06 &middot; System design (Season 3, Part 7 — distributed tracing: trace IDs, head vs tail sampling, SSRN Oct 2026 detection study)</div>
+<article class="post">
+<p>A customer clicks "buy." Four hundred and twenty milliseconds later, the order confirms — or it doesn't, and your on-call engineer gets paged at 3 a.m. with a checkout error rate that jumped from 0.1% to 2%. The question is never "is something broken?" The question is <em>where</em>, among the fifty services that touched that request: the gateway, auth, cart, inventory, pricing, payment, fraud check, the bank's 3D Secure call, the order database, the email service, the warehouse queue — and forty more you forgot existed.</p>
+<p>Logs can't answer that question. A log line tells you what one service saw. A trace tells you what the <em>request</em> saw, end to end, with a clock attached to every hop. Distributed tracing is the difference between searching fifty haystacks and reading one timeline.</p>
+<p>This is Season 3, Part 7. The benchmark hook today is a detection-rate number with real teeth: at 1% head sampling, you keep 4.8% of a rare endpoint's failures — and the fix, tail sampling, keeps 100% of them at 3.9% of the volume.</p>
+<h2>The ELI5 version</h2>
+<p>Imagine a relay race where the baton is passed fifty times, and one runner drops it. Without tracing, you have fifty runners each writing in their own diary: "I ran fine." With tracing, every runner writes their split time on the <em>same</em> baton, so when the baton arrives late you can see exactly which handoff was slow — the bank call took 150 ms of a 420 ms race, and everything else was fast.</p>
+<p>The baton is the <strong>trace ID</strong>: one 128-bit number, generated at the edge, passed in a header (<code>traceparent</code>) to every service the request touches. Each handoff is a <strong>span</strong>: a named operation with a start time, an end time, and a 64-bit span ID. The spans link parent-to-child, and together they form the trace — a tree of everything one request did, in order.</p>
+<h2>How it works: IDs, spans, and the collector</h2>
+<p>The mechanics are deliberately boring, which is why they work at scale:</p>
+<ol>
+<li><strong>The edge generates a trace ID.</strong> The gateway (or the first instrumented service) mints a random 128-bit trace ID and a 64-bit span ID for the root span, and puts them in the <code>traceparent</code> header: <code>00-&lt;trace-id&gt;-&lt;span-id&gt;-01</code>. The last two digits are flags — <code>01</code> means "sampled, keep this trace."</li>
+<li><strong>Every service propagates it.</strong> Each downstream call — HTTP, gRPC, a message onto a queue — carries the same trace ID and a new span ID, with the caller's span recorded as the parent. No service needs to know the whole tree; it just passes the baton.</li>
+<li><strong>Spans flow to a collector.</strong> Services export spans (usually in batches, via OTLP) to an OpenTelemetry Collector, which enriches, batches, and forwards them to a backend — Jaeger, Tempo, Datadog, Honeycomb, your vendor of choice.</li>
+<li><strong>The backend stitches the tree.</strong> Spans sharing a trace ID are assembled into the waterfall you actually look at during an incident.</li>
+</ol>
+<p>Here's the waterfall for one checkout — eleven of its roughly fifty spans:</p>
+<p><img alt="One checkout's waterfall: the gateway spans the full 420 ms; auth, cart, inventory and pricing run early; payment takes 180 ms with a 150 ms 3D Secure bank call inside it; the order write, email, and warehouse queue finish the request." src="assets/tracing_waterfall.png" /></p>
+<p>Read it the way an on-call engineer does: the gateway bar is the whole request, 420 ms. Everything inside it is a suspect, and the longest bar that isn't explained by its children is the culprit. Here the payment span is 180 ms, and inside it the 3DS bank call is 150 ms — the bank, not your code, is the slow part. Without the trace, you'd be staring at a 420 ms p99 and guessing.</p>
+<h2>Why it breaks: the volume problem</h2>
+<p>Tracing's failure mode is not accuracy — it's cost. The arithmetic is brutal and it scales with everything you like about your architecture:</p>
+<ul>
+<li>5,000 requests/second × 10 spans per request = <strong>50,000 spans/second</strong></li>
+<li>50,000 × 86,400 seconds/day × 30 days ≈ <strong>130 billion spans/month</strong></li>
+<li>At commercial APM prices, that's roughly <strong>$25,000–$60,000 a month</strong> — for the privilege of storing mostly healthy <code>200 OK</code> traces nobody will ever read.</li>
+</ul>
+<p>So you sample. And <em>where</em> you sample decides what you can still find.</p>
+<p><strong>Head sampling</strong> decides at the root span, before the request has done anything: keep this trace or drop it, usually by hashing the trace ID (<code>TraceIdRatioBased</code>, <code>OTEL_TRACES_SAMPLER=parentbased_traceidratio</code>, <code>OTEL_TRACES_SAMPLER_ARG=0.1</code> for 10%). It is stateless, costs zero extra collector RAM, and works with any load balancer. It is also blind: at the moment of the decision, nobody knows whether this request will succeed, fail, or take ten seconds.</p>
+<p><strong>Tail sampling</strong> decides after the trace completes: the collector buffers every span, waits out a <code>decision_wait</code> window (typically 10–30 seconds), then keeps the trace if it matches a policy — error status, latency over a threshold, a VIP tenant, plus a small baseline of healthy traffic. It knows how the request ended. The price is state: whole traces sit in collector RAM until the verdict.</p>
+<p>The difference shows up exactly where it hurts. An October 2026 simulation study (30 services, 59 endpoints, 2,500 incident trials, 1,247 pipeline configurations) measured it precisely:</p>
+<ul>
+<li><strong>Head sampling at 1% detected 4.8% of low-traffic endpoint failures</strong>, against 89.8% at full fidelity. The rare errors — the ones that only hit one endpoint, a handful of times a day — are the first thing head sampling throws away.</li>
+<li><strong>Tail sampling matched full-fidelity detection in every incident class, at 3.9% of the span volume</strong>, with 25–35 seconds of added delay.</li>
+</ul>
+<p>The intuition is simple probability. If an error happens once a day and you keep 1% of traces, you keep that error 1% of the time. Five times a day: 4.9%. Twenty times a day: 18.2%. The errors you most need — the rare ones, the first sign of a new failure — are the ones head sampling is mathematically worst at catching:</p>
+<p><img alt="Probability of keeping at least one copy of a rare error, vs head-sampling rate, for errors occurring 1, 5, or 20 times a day. At 1% head sampling the once-a-day error is kept 1% of the time; tail sampling keeps 100% of errors at 3.9% of span volume." src="assets/tracing_detection.png" /></p>
+<h2>The cost arithmetic</h2>
+<p>Sampling cuts how many spans you keep; it does not fix bloated spans. A span carrying a full request payload or a high-cardinality attribute like a user ID costs the same per span whether you keep 10% or 100%. Trim attributes first, then tune the rate. With that caveat, the ingest math at 10,000 spans/second, 1 KB per span, $0.30/GB:</p>
+<p><img alt="Monthly ingest cost vs fraction of spans kept: $7,776 at 100%, $3,888 at 50%, $778 at 10%, $304 at tail sampling's 3.9%, $78 at 1%." src="assets/tracing_cost.png" /></p>
+<table>
+<thead>
+<tr>
+<th>Kept</th>
+<th>Monthly ingest</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>100%</td>
+<td>$7,776</td>
+</tr>
+<tr>
+<td>50%</td>
+<td>$3,888</td>
+</tr>
+<tr>
+<td>10% (head)</td>
+<td>$778</td>
+</tr>
+<tr>
+<td><strong>3.9% (tail, full detection)</strong></td>
+<td><strong>$304</strong></td>
+</tr>
+<tr>
+<td>1% (head)</td>
+<td>$78</td>
+</tr>
+</tbody>
+</table>
+<p>Tail sampling at 3.9% costs $304 a month and catches what $7,776 catches. Head sampling at 1% costs $78 and catches almost nothing rare. The $226 difference between them is the cheapest incident-detection insurance in your stack — <em>provided</em> the rest of your bill is actually ingestion and retention. If your dominant cost is SDK overhead or cross-zone egress, only an earlier decision helps, because tail sampling still pays to move every span to the collector before dropping it.</p>
+<p>And tail sampling has its own bill: RAM. The buffer math is <code>spans/second × decision_wait × bytes/span</code>:</p>
+<p><img alt="Collector RAM needed to buffer traces until the sampling verdict, vs spans per second, for decision_wait of 10, 15, and 30 seconds. At 50,000 spans/s and a 15 s wait, the buffer is 750 MB." src="assets/tracing_tail_buffer.png" /></p>
+<p>At 50,000 spans/s with a 15-second wait, the tail tier buffers 750 MB — fine. At a 30-second wait, 1.5 GB, and if the buffer fills, the collector starts dropping whole traces <em>before</em> the policy runs, which silently reintroduces exactly the blindness you bought tail sampling to avoid. The production shape is two tiers: stateless load-balancing collectors that hash every span's trace ID (via the <code>loadbalancingexporter</code>) so all spans of one trace land on the same stateful replica, then the tail-sampling tier with <code>num_traces</code> and <code>memory_limiter</code> bounds set hard. Size the buffer above peak load, or don't run tail sampling at all — a tail sampler that drops under load is worse than head sampling, because it <em>looks</em> like full coverage.</p>
+<h2>The interview angle</h2>
+<p>"Design tracing for a 50-service checkout flow" is a system-design interview staple, and the expected answer has a shape:</p>
+<ol>
+<li><strong>Propagate a trace ID at the edge</strong> (W3C <code>traceparent</code>), one ID per request, parent-child span links, async boundaries (queues, callbacks) propagate too — that's where most real implementations leak.</li>
+<li><strong>Sample deliberately, not by default.</strong> Head sampling for volume, tail sampling for errors and slow traces, and a stated policy: 100% of errors, 100% of traces over your p99 SLO, 1–2% baseline of healthy traffic.</li>
+<li><strong>Name the costs.</strong> Spans/second × bytes × retention days is the bill; the collector tier is the operational cost; the decision_wait buffer is the hidden RAM cost.</li>
+<li><strong>Say what tracing doesn't do.</strong> It doesn't replace metrics (you can't alert on a trace) or logs (a span has no stack trace). The three pillars answer different questions: metrics say <em>something is wrong</em>, traces say <em>where</em>, logs say <em>why</em>.</li>
+</ol>
+<p>The common wrong answer is "sample 1% and keep errors" — which is precisely the configuration that keeps 1% of errors. If the interviewer asks one follow-up, it's "how do you keep 100% of errors while storing 4% of spans?" — and the answer is tail sampling with a two-tier collector.</p>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>A trace is one request's timeline across every service it touched</strong> — one 128-bit trace ID, parent-child spans, stitched at the backend.</li>
+<li><strong>Head sampling is cheap and blind</strong>: 1% sampling keeps 1% of your once-a-day errors. It optimises the bill, not the debugging.</li>
+<li><strong>Tail sampling keeps 100% of errors at ~3.9% of span volume</strong> (October 2026 simulation, 2,500 incident trials) — but you pay in collector RAM and a two-tier topology, and an undersized buffer silently drops the traces you wanted most.</li>
+<li><strong>Do the cost math before the sampling math</strong>: spans/s × bytes × seconds × kept fraction × price/GB. At 10k spans/s, tail sampling is $304/mo against $7,776 for everything.</li>
+<li><strong>Trim attributes before tuning rates.</strong> Sampling decides how many spans survive; it never fixes a bloated span.</li>
+</ul>
+<p><em>Next in Season 3: Part 8 — Backups &amp; disaster recovery: RPO/RTO arithmetic. Follow the dev.to profile for the next part.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/distributed_tracing.ipynb">distributed_tracing.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

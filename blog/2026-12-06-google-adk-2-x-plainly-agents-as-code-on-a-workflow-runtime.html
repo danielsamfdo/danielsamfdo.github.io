@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Google ADK 2.x, Plainly: Agents as Code on a Workflow Runtime | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>Google ADK 2.x, Plainly: Agents as Code on a Workflow Runtime</h1>
+<div class="meta">2026-12-06 &middot; GDE #18 / Google ADK 2.x (Workflow Runtime — graph-based agents as code; refund flow 2 LLM calls vs ~10, 22.6% off-script at 5 routing decisions, Python 2.16.0)</div>
+<article class="post">
+<p>A customer asks for a refund. The old way: hand one autonomous agent a system prompt with five steps and hope the model follows them in order. The new way, in Google's Agent Development Kit 2.0: draw the five steps as a graph, let deterministic code decide what happens next, and spend the model's intelligence only on the two steps that are actually ambiguous — reading the complaint, and drafting the reply.</p>
+<p>That is the whole idea of ADK 2.0, and it is the most important change in the framework since it launched on April 9, 2025. The Workflow Runtime, generally available for Python since May 19, 2026 (Go June 30, TypeScript August 21), moves ADK "from a hierarchical agent executor to a graph-based execution engine." Agents, tools, and plain functions become nodes in a workflow graph, and every edge is a deterministic transition. The model stops being the orchestrator and goes back to being the reasoning engine.</p>
+<p>This is GDE post #18, the first post of the ADK lane. The vLLM lane taught us to measure serving; the ADK lane measures the agent layer that sits on top of it. Every number below is recomputed in the companion notebook.</p>
+<h2>The ELI5 version</h2>
+<p>Think of a hospital. In the 1.x world, one brilliant doctor does everything: triage, blood tests, surgery, billing — and decides what to do next by reading a long instruction sheet between each step. Brilliant, but every decision costs a consultation, and a tired doctor sometimes skips a step.</p>
+<p>In the 2.0 world, the hospital has a flowchart on the wall. The flowchart says: blood test first, then surgery, then billing — no decision needed, just follow the arrows. The doctor is still there, but only for the two steps that need judgment: reading the symptoms, and explaining the diagnosis. Everything else is a nurse with a checklist.</p>
+<p>The flowchart is the Workflow Runtime. The doctor is the LLM. The nurses are tools. ADK 2.0 is the hospital deciding that routing belongs on the wall, not in the doctor's head.</p>
+<h2>The refund, two ways</h2>
+<p>Google's own launch post for ADK 2.0 uses a customer refund as the example, because it is the perfect five-step process: fetch the purchase history, read the complaint against the policy, issue the refund, draft the confirmation email, close the ticket. Three of those steps are deterministic — a database query, a Stripe API call, a CRM update. Two are genuinely ambiguous — only a model can read a furious email and decide whether the policy covers it, and only a model can draft a reply that sounds human.</p>
+<p>The autonomous-agent version hands all five steps to one agent loop:</p>
+<pre><code class="language-python">from google.adk.agents import Agent
+from my_tools import fetch_purchase_history, get_policy, send_email, issue_refund, close_ticket
+
+refund_agent = Agent(
+    model=&quot;gemini-2.5-flash&quot;,
+    instruction=&quot;&quot;&quot;Process refunds: 1) fetch purchase history, 2) read the
+    complaint against the policy, 3) issue the refund via Stripe, 4) draft a
+    confirmation email, 5) close the ticket. Do the steps in order.&quot;&quot;&quot;,
+    tools=[fetch_purchase_history, get_policy, send_email, issue_refund, close_ticket],
+)
+</code></pre>
+<p>It works — until it doesn't. Every step boundary is a model decision: which tool to call, whether the previous step actually finished, whether to retry or move on. A five-step flow with two model calls per step (one to route, one to execute) is ~10 LLM calls per refund, and every routing decision is a chance to take a wrong branch. If each routing decision has even a 5% chance of going wrong, five sequential decisions give a <strong>22.6% chance that at least one step goes off-script</strong> — the arithmetic is <code>1 - 0.95^5</code>, and it is the same compounding that kills every long autonomous chain.</p>
+<p>The 2.0 workflow version draws the graph:</p>
+<pre><code class="language-python">from google.adk import Workflow
+from google.adk.agents import Agent
+
+analyze_complaint_agent = Agent(
+    model=&quot;gemini-2.5-flash&quot;,
+    instruction=&quot;Read the complaint against the policy. Return: covered or not, and why.&quot;,
+)
+draft_email_agent = Agent(
+    model=&quot;gemini-2.5-flash&quot;,
+    instruction=&quot;Draft a confirmation email in the customer's language.&quot;,
+)
+
+workflow = Workflow(
+    # nodes: fetch history (tool) -&gt; analyze (LLM) -&gt; issue refund (tool)
+    #        -&gt; draft email (LLM) -&gt; close ticket (tool)
+    # edges are code, not prompts — the route is fixed before the run starts
+)
+</code></pre>
+<p>The same refund now costs <strong>2 LLM calls instead of ~10</strong>, and the wrong-branch probability drops to zero — there is no branch to get wrong, because the edges are code. The model is used exactly twice, on the two steps where ambiguity lives. Everything else is a function call that costs ~5 ms and $0.</p>
+<p><img alt="The refund as a graph: fetch history (tool), read complaint (LLM), issue refund (tool), draft email (LLM), close ticket (tool). Every edge is a deterministic transition." src="assets/adk_refund_graph.png" /></p>
+<h2>The compounding nobody budgets for</h2>
+<p>The failure math is the post's central number, because it is the one teams never compute before shipping an autonomous agent. The per-decision error rate <code>p</code> is small — a good model routes correctly 95–98% of the time. But routing decisions multiply:</p>
+<p><img alt="Probability that at least one routing decision goes wrong, vs the number of sequential LLM routing decisions, for per-decision error rates of 2%, 5%, and 10%. At 5 steps and 5% per decision, the chance is 22.6%." src="assets/adk_failure_math.png" /></p>
+<table>
+<thead>
+<tr>
+<th>Steps</th>
+<th>p = 2%</th>
+<th>p = 5%</th>
+<th>p = 10%</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>3</td>
+<td>5.9%</td>
+<td>14.3%</td>
+<td>27.1%</td>
+</tr>
+<tr>
+<td>5</td>
+<td>9.6%</td>
+<td><strong>22.6%</strong></td>
+<td>41.0%</td>
+</tr>
+<tr>
+<td>10</td>
+<td>18.3%</td>
+<td>40.1%</td>
+<td>65.1%</td>
+</tr>
+</tbody>
+</table>
+<p>A ten-step autonomous flow at 5% per decision fails more often than it succeeds at staying on-script — 40.1% of runs take at least one wrong branch. That is not a model-quality problem. It is an architecture problem: you asked a probabilistic component to do deterministic work. The workflow graph removes the multiplication entirely. The model's error rate still applies to the two steps it actually performs — reading the complaint, drafting the email — but a misread complaint is a <em>content</em> error you can catch with a review step, not a <em>routing</em> error that silently skips the refund.</p>
+<h2>What it costs, measured</h2>
+<p>The same refund, priced with the notebook's model (300 ms and ~$0.004 per LLM call at ~2,000 tokens on a flash-class model; 5 ms and $0 per tool call):</p>
+<p><img alt="Calls and latency per refund: the autonomous agent makes ~10 LLM calls and takes ~3,000 ms; the workflow makes 2 LLM calls plus 3 tool calls and takes ~615 ms." src="assets/adk_cost_latency.png" /></p>
+<ul>
+<li><strong>LLM calls:</strong> 10 → 2 (5x fewer)</li>
+<li><strong>Latency:</strong> ~3,000 ms → ~615 ms (4.9x faster)</li>
+<li><strong>Model spend:</strong> ~$0.040 → ~$0.008 per refund (5x cheaper)</li>
+</ul>
+<p>At 10,000 refunds a month, that is $400 → $80 in model spend and ~6.6 hours of cumulative customer waiting time removed — and the waiting-time number is the one that shows up in CSAT before the cost number shows up in a bill. These are modelled figures, not a live benchmark: the 300 ms and $0.004 per-call assumptions are stated in the notebook and easy to re-run with your own model's real numbers. The shape is what matters — every deterministic step you move from prompt to code removes one LLM call, one latency hit, and one compounding error term.</p>
+<h2>The three workflow shapes, and what changed in 2.0</h2>
+<p>ADK 2.0 ships three headline features on top of the runtime:</p>
+<ol>
+<li><strong>Graph-based workflows.</strong> Nodes (agents, code functions, tools, other workflows) joined by edges. Use them when the process is fixed and you want it defined in code instead of in a prompt. This is the refund.</li>
+<li><strong>Dynamic workflows.</strong> Code-based logic for loops and complex branching — the process is built at runtime, in ordinary code, for flows too tangled to draw as a static graph.</li>
+<li><strong>Collaborative agent teams.</strong> A coordinator agent delegates to sub-agents, which return control to the parent automatically when they finish. Supported in Python and Go as of November 2026.</li>
+</ol>
+<p>The 1.x workflow agents — <code>SequentialAgent</code>, <code>ParallelAgent</code>, <code>LoopAgent</code> — still run, but ADK marks them superseded by graph and dynamic workflows in Python, TypeScript, Go, and Kotlin. And the upgrade is not free. Three breaking changes to budget for:</p>
+<ul>
+<li><strong>Custom <code>_run_async_impl()</code> overrides no longer function.</strong> Logic that lived there moves to <code>BeforeAgentCallback</code> or <code>AfterAgentCallback</code>.</li>
+<li><strong>The event schema grew <code>node_info</code> and <code>output</code> fields.</strong> Custom session stores with rigid database columns need a migration script first — skip it and the failure mode is silent state loss on graph replay.</li>
+<li><strong>A broad <code>except</code> inside a tool disables the new automatic retries.</strong> Catch narrowly, or the runtime can't help you.</li>
+</ul>
+<p>The version picture as of today: Python is at <strong>2.16.0</strong> (PyPI, current), released on a roughly two-week cadence — 2.13.0 on October 23, 2.15.1 on November 25. Java 1.0 shipped March 30, 2026. Five languages, one graph engine, Apache 2.0.</p>
+<p><img alt="ADK timeline: 1.0 launches April 9, 2025; Java 1.0 March 30, 2026; Python 2.0 GA May 19, 2026; Go 2.0 GA June 30, 2026; TypeScript 2.0 GA August 21, 2026; Python 2.16.0 latest." src="assets/adk_timeline.png" /></p>
+<h2>Where it deploys</h2>
+<p>The same ADK source deploys unchanged to Cloud Run, to GKE, or to the managed Agent Runtime on Google Cloud's Gemini Enterprise Agent Platform (renamed from Vertex AI Agent Engine at Google Cloud Next 2026). The agent layer is deliberately thin: the <code>Agent</code> class (model + instruction + tools + sub-agents), function tools built from ordinary Python functions with docstrings, <code>McpToolset</code> for any MCP server, built-in tools (<code>google_search</code>, <code>url_context</code>, <code>VertexAiSearchTool</code>, code execution), and A2A for exposing agents to each other. The framework holds the loop, the sub-agents, the evals, and the deploy command together — it does not try to be the model, the cloud, or the database.</p>
+<h2>The state of the art, and the honest limits</h2>
+<p>ADK 2.0 is the clearest statement yet of a pattern the whole industry is converging on: deterministic scaffolding around probabilistic reasoning. LangGraph draws the same graph, CrewAI and AutoGen orchestrate the same teams, and every one of them exists because the same lesson keeps being relearned — the model is the most expensive and least reliable router you own, so route in code.</p>
+<p>What ADK adds is the Google-stack integration: the same agents deploy to the managed runtime, the same eval framework from GDE #22's upcoming post tests them, and the model underneath is Gemini. What it does not add is a free lunch. A workflow graph is only as correct as the process you drew — if the refund policy has an exception your graph doesn't model, the graph will confidently do the wrong thing, deterministically, every time. The failure mode moves from "the model wandered off" to "the flowchart was wrong," and flowcharts are fixed by product people, not by prompt engineering. That is a better failure mode, but it is still a failure mode — and it is why the eval post (Dec 10) exists.</p>
+<h2>Takeaways</h2>
+<ul>
+<li><strong>Route in code, reason in the model.</strong> Every step whose next action is knowable in advance should be an edge, not a prompt.</li>
+<li><strong>Routing errors compound multiplicatively.</strong> Five decisions at 5% each is a 22.6% chance of going off-script. Graphs remove the multiplication.</li>
+<li><strong>The 2.0 refund is 5x fewer LLM calls, 4.9x faster, 5x cheaper</strong> — on stated, re-runnable model assumptions, and the shape holds for any model price.</li>
+<li><strong>Budget the migration.</strong> <code>_run_async_impl()</code> overrides, the event-schema fields, and broad <code>except</code> blocks are the three traps.</li>
+<li><strong>Start with the refund.</strong> It is the smallest workflow that proves the pattern, and it is the notebook: a five-node graph, a simulated model, and the failure math, all runnable.</li>
+</ul>
+<p><em>This is GDE post #18 of 36. Next: multi-agent orchestration — sequential, parallel, loop, and when each breaks (Dec 7). The companion notebook rebuilds the refund workflow as a runnable graph and recomputes every number in this post.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/adk_workflow_refund.ipynb">adk_workflow_refund.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
