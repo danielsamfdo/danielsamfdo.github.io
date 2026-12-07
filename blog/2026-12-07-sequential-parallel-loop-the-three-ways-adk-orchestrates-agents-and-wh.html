@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sequential, Parallel, Loop: The Three Ways ADK Orchestrates Agents — and When Each Breaks | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>Sequential, Parallel, Loop: The Three Ways ADK Orchestrates Agents — and When Each Breaks</h1>
+<div class="meta">2026-12-07 &middot; GDE #19 / Google ADK orchestration (sequential/parallel/loop — when each breaks; templates deprecated in ADK 2.x for Workflow graph, verified vs google-adk 2.13.0 Dec 7)</div>
+<article class="post">
+<p>Three agents, one job: research a trip, book the hotel, draft the itinerary. You can run them one after another, all at once, or in a loop until a critic is happy. Google's Agent Development Kit gives you exactly three shapes for that choice — <code>SequentialAgent</code>, <code>ParallelAgent</code>, and <code>LoopAgent</code> — and in ADK 2.x, all three are deprecated in favour of one graph primitive, <code>Workflow</code>. This post is the field guide: what each shape costs in latency, dollars, and failure probability, when each one breaks, and what replaces it.</p>
+<p>This is GDE post #19, the second post of the ADK lane. Yesterday's post put agents as code on ADK 2.0's Workflow Runtime; today we measure the three orchestration patterns that runtime subsumes. Every number below is recomputed in the companion notebook.</p>
+<h2>The ELI5 version</h2>
+<p>Think of a kitchen. A <strong>sequential</strong> kitchen has one cook: chop, then fry, then plate. Nothing overlaps, nothing gets confused, but dinner takes the sum of every step. A <strong>parallel</strong> kitchen has three cooks: one chops, one fries, one plates — all at once. Dinner is ready when the slowest cook finishes, but you pay three salaries and the cooks can't talk to each other mid-task. A <strong>loop</strong> kitchen has one cook and one taster: cook, taste, fix, taste again, until the taster nods or the clock runs out. Best food of the three — if the taster ever nods.</p>
+<p>ADK's three workflow agents are those three kitchens, written as code. The cook is an <code>LlmAgent</code>. The kitchen layout is the workflow agent. And the bill — latency, tokens, and the chance something goes wrong — depends entirely on which layout you picked.</p>
+<h2>The three shapes, precisely</h2>
+<p>ADK 1.x shipped three <strong>workflow agents</strong>: agents that control <em>when</em> their sub-agents run, and never ask a model. The sub-agents inside can still be LLM agents; only the <em>order</em> is fixed. They share one session state, and data moves between stages with <code>output_key</code> (save) and <code>{key}</code> template variables (read).</p>
+<table>
+<thead>
+<tr>
+<th>Shape</th>
+<th>Runs sub-agents…</th>
+<th>Stops when…</th>
+<th>Typical job</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>SequentialAgent</code></td>
+<td>one at a time, in list order</td>
+<td>the last one finishes</td>
+<td>outline → draft → polish</td>
+</tr>
+<tr>
+<td><code>ParallelAgent</code></td>
+<td>all at the same time</td>
+<td>every branch has finished</td>
+<td>three researchers at once</td>
+</tr>
+<tr>
+<td><code>LoopAgent</code></td>
+<td>in list order, again and again</td>
+<td>one escalates, or <code>max_iterations</code></td>
+<td>write → review → revise</td>
+</tr>
+</tbody>
+</table>
+<p>Google's own codelab builds the same travel planner with all three: a <code>SequentialAgent</code> runs research → plan → book → critic in order; a <code>ParallelAgent</code> fans out three independent researchers (attractions, restaurants, transport); a <code>LoopAgent</code> wraps a critic and a refiner with <code>max_iterations=3</code>, exiting early when the critic sets <code>tool_context.actions.escalate = True</code>. The three shapes nest: the codelab's final system is a sequential pipeline whose stages are themselves parallel and loop workflows, coordinating six agents.</p>
+<p>The cost model is the whole story. Give each agent a latency L, a token cost C, and a per-step failure probability p:</p>
+<ul>
+<li><strong>Sequential:</strong> latency = L₁ + L₂ + L₃. Cost = C₁ + C₂ + C₃. Failure = 1 − (1−p)³ — one bad step poisons the chain, and every later step works on corrupted input.</li>
+<li><strong>Parallel:</strong> latency = max(L₁, L₂, L₃). Cost = C₁ + C₂ + C₃ (same tokens, bought at once). Failure = 1 − (1−p)³ too — but a failed branch doesn't corrupt the others, because branches never see each other's output.</li>
+<li><strong>Loop:</strong> latency = N × (L_write + L_review). Cost = N × (C_write + C_review). Failure <em>falls</em> with N — each pass is a chance to fix the last one — but only if the critic can actually tell good from bad.</li>
+</ul>
+<p><img alt="The three orchestration shapes" src="assets/adk_shapes.png" /></p>
+<h2>Sequential: the pipeline that adds up</h2>
+<p>The sequential shape is the default for a reason: it is the only one where step 2 can use step 1's output. The travel planner's research feeds the itinerary, which feeds the booking. No shape other than sequential (or a graph with the same edges) can do that.</p>
+<p>Its failure mode is arithmetic. Take three agents at 2 seconds each and a 5% chance per step of going off-script — the same 5% figure from yesterday's refund post. Sequential latency is 6 seconds, and the chance at least one step goes wrong is <code>1 − 0.95³ = 14.3%</code>. Add two more steps and you're at 22.6%. The pipeline's reliability is the product of its stages, so every stage you add costs reliability you can measure in advance.</p>
+<p>The second failure mode is the <strong>stale handoff</strong>: step 2 reads <code>{research}</code> from session state, but step 1 wrote a partial result because it hit its own output limit. Step 2 then confidently plans a trip around half a hotel list. Sequential pipelines need a schema check between stages — a cheap tool call that validates the previous output before the next agent sees it — or the first silent truncation becomes a confident wrong answer three steps later.</p>
+<p>The third failure mode is the <strong>slowest-step tax</strong>: a pipeline's latency is the sum, so one 8-second agent in a chain of 2-second agents makes the whole chain 14 seconds. If a step doesn't depend on the previous one, it doesn't belong in the sequence — move it to a parallel branch.</p>
+<p><img alt="Sequential latency and failure arithmetic" src="assets/adk_sequential.png" /></p>
+<h2>Parallel: the fan-out that pays in tokens</h2>
+<p>Parallel is the only shape that <em>reduces</em> latency: three 2-second researchers finish in ~2 seconds instead of 6. That is the whole pitch, and it is real — Google's codelab uses it exactly for independent research tasks.</p>
+<p>But parallel has three costs that the latency number hides:</p>
+<ol>
+<li><strong>You pay for all branches, always.</strong> Three researchers cost three times the tokens of one, even when two of them return nothing useful. Parallel trades money for time at a fixed exchange rate: N branches cost N× tokens to save (N−1)× latency.</li>
+<li><strong>Branches can't see each other.</strong> Each sub-agent runs in an isolated branch with its own context. If the restaurant researcher needs to know which neighbourhood the attractions researcher picked, parallel can't help — that dependency makes the tasks sequential, and forcing them parallel produces two good answers that don't fit together.</li>
+<li><strong>The join is the bottleneck.</strong> <code>ParallelAgent</code> finishes when <em>every</em> branch finishes, so one slow branch sets the latency — and one failed branch has to be handled by whatever reads the joined output. A fan-out with a 5%-failure branch has the same 14.3% chance that <em>something</em> in the fan-out fails; the difference from sequential is that the other branches' outputs are still usable.</li>
+</ol>
+<p>The rule: fan out only when the branches are <strong>independent</strong> (no shared inputs beyond the original request) and <strong>similarly fast</strong> (the slowest branch shouldn't be 4× the others, or you've built a sequential pipeline with extra steps). The notebook measures this: with branch latencies of 2, 2, and 8 seconds, parallel finishes in 8 seconds — barely better than sequential's 12, at 3× the token cost.</p>
+<p><img alt="Parallel fan-out: latency vs token cost" src="assets/adk_parallel.png" /></p>
+<h2>Loop: the critic that may never nod</h2>
+<p>The loop is the only shape that improves quality instead of just moving work around. A writer drafts, a critic reviews, the writer revises, and the cycle repeats until the critic escalates (done) or <code>max_iterations</code> is hit. Google's codelab caps it at 3 iterations.</p>
+<p>Its failure modes are the most interesting, because they are about the <em>critic</em>, not the writer:</p>
+<ul>
+<li><strong>The critic can't tell good from bad.</strong> If the critic approves 90% of drafts on the first pass regardless of quality, the loop adds cost and latency for nothing. If it rejects everything, you burn <code>max_iterations</code> × (write + review) on every request and return the last draft anyway. The loop's value is exactly the critic's discrimination: measure the critic's approval rate on good vs bad drafts before you trust it.</li>
+<li><strong>Oscillation.</strong> The writer fixes issue A and reintroduces issue B; the critic flags B; the writer fixes B and reintroduces A. With no memory of previous revisions, a loop can cycle forever — which is why <code>max_iterations</code> is a required safety net, not an optional parameter.</li>
+<li><strong>Cost explosion.</strong> A 3-iteration loop costs 3× the write cost plus 3× the review cost. On the toy numbers in the notebook (write 2s / $0.004, review 1s / $0.002), a 3-iteration loop costs $0.018 and 9 seconds for a task one write + one review does for $0.006 and 3 seconds. You pay 3× for the quality gain — worth it when a wrong itinerary costs a refund, not worth it when the output is a draft the user edits anyway.</li>
+</ul>
+<p>The notebook simulates this: with a critic that catches 80% of defects per pass and a writer that adds back a small (~1-point) defect rate each pass, 3 iterations cut the defect rate from 30% to ~1.5%. But with a critic that catches only 30% per pass, 3 iterations leave ~12.5% defective — and you've still paid 3×. The loop is only as good as its critic, and the critic is the part nobody benchmarks.</p>
+<p><img alt="Loop quality vs cost across iterations" src="assets/adk_loop.png" /></p>
+<h2>The plot twist: all three are deprecated</h2>
+<p>Here is the part that changes how you should write ADK code in December 2026. In ADK 2.x, <code>SequentialAgent</code>, <code>ParallelAgent</code>, and <code>LoopAgent</code> are <strong>deprecated</strong> in favour of the graph <code>Workflow</code> from yesterday's post. Verified against <code>google-adk</code> 2.13.0 on December 7, 2026: the three classes carry deprecation notices, and the migration maps each one to edges:</p>
+<pre><code class="language-python">from google.adk.agents import LlmAgent
+from google.adk.workflow import Workflow, START
+
+# SequentialAgent([draft, polish]) becomes edges
+pipeline = Workflow(name=&quot;pipeline&quot;, edges=[(START, draft), (draft, polish)])
+
+# ParallelAgent([a, b]) becomes a fan-out with a join node
+# LoopAgent becomes an edge back to an earlier node with an exit route
+</code></pre>
+<p>The shortcut classes still run — they compile to the same graph machinery underneath — but they are one-liners for trivial shapes now. The decision rule from the ADK pattern guides is blunt: if you need any of conditional branching, revision loops with exit conditions, fan-in joins, dynamic scheduling, or mixing LLM steps with plain Python steps, use <code>Workflow</code>. The three templates survive for two cases only: a strictly linear pipeline of ~3 steps with no routing, and a fan-out of independent tasks with no join logic.</p>
+<p>Two practical gotchas from the migration guides, both worth knowing before you refactor:</p>
+<ul>
+<li><strong><code>run_live</code> doesn't exist on two of the three.</strong> <code>ParallelAgent.run_live</code> and <code>LoopAgent.run_live</code> raise <code>NotImplementedError</code> — if you need live (streaming, bidirectional) execution, those shapes were never available to you; the graph <code>Workflow</code> is the path.</li>
+<li><strong>A <code>Workflow</code> can't yet be a sub-agent of an LLM-driven agent.</strong> If you need a fixed pipeline <em>inside</em> an agent team where a router LLM picks the pipeline, the deprecated templates are still the way to do it. That limitation is the one reason the old classes still appear in new tutorials.</li>
+</ul>
+<p>The deprecation is not a funeral — it's a consolidation. Everything the three shapes do, the graph does, plus branching, cycles, and Python-node steps the templates could never express. Learn the three shapes to understand the patterns; write new code as a <code>Workflow</code>.</p>
+<h2>When each breaks — the cheat sheet</h2>
+<table>
+<thead>
+<tr>
+<th>Pattern</th>
+<th>Use it when…</th>
+<th>It breaks when…</th>
+<th>Watch this number</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Sequential</td>
+<td>each step needs the last one's output</td>
+<td>a step is slow (sum latency) or silently truncates</td>
+<td><code>1 − (1−p)ⁿ</code> — off-script chance</td>
+</tr>
+<tr>
+<td>Parallel</td>
+<td>branches are independent and similarly fast</td>
+<td>branches need each other's output, or one is 4× slower</td>
+<td>N× token cost for max-latency gain</td>
+</tr>
+<tr>
+<td>Loop</td>
+<td>quality matters more than cost, critic is sharp</td>
+<td>critic can't discriminate, or writer oscillates</td>
+<td>defect rate after N passes vs cost</td>
+</tr>
+<tr>
+<td><code>Workflow</code> graph</td>
+<td>anything with a branch, a cycle, or a join</td>
+<td>you need it as a sub-agent of a router LLM (not yet supported)</td>
+<td>edges are code — zero routing LLM calls</td>
+</tr>
+</tbody>
+</table>
+<h2>State of the art</h2>
+<p>ADK 2.0's graph runtime is the current default for new multi-agent Python work (GA for Python since May 19, 2026; Go June 30; TypeScript August 21), and the December 2026 codelab — pinned to <code>google-adk</code> 2.9.2 — still teaches the three templates first, because they are the clearest way to learn the patterns before the graph subsumes them. The honest status: the templates are deprecated but not removed, the graph is the idiomatic default, and the one gap (Workflow-as-sub-agent) keeps the templates alive inside router-led teams. If you're starting a multi-agent app this week, write the graph; if you're maintaining a 1.x app, the templates still work and the migration is a mechanical edge-list rewrite.</p>
+<h2>Takeaways</h2>
+<ol>
+<li><strong>Sequential adds latency and multiplies failure.</strong> Three 2-second steps at 5% off-script each: 6 seconds, 14.3% chance something goes wrong. Add a schema check between stages.</li>
+<li><strong>Parallel buys time with tokens.</strong> Three researchers finish in ~2 seconds instead of 6 — at 3× the token cost, and only if the branches are independent and similarly fast.</li>
+<li><strong>A loop is only as good as its critic.</strong> With an 80%-catch critic, 3 passes cut defects 30% → ~1.5%; with a 30%-catch critic, you're left at ~12.5% after paying 3×.</li>
+<li><strong>All three are deprecated in ADK 2.x.</strong> The graph <code>Workflow</code> subsumes them; migrate new code, keep the templates only for trivial shapes and for pipelines nested inside a router LLM.</li>
+<li><strong>The routing LLM is the cost to kill.</strong> Yesterday's refund: 2 LLM calls instead of ~10. The shapes exist so the model reasons only where ambiguity lives.</li>
+</ol>
+<p><em>Follow <a href="https://dev.to/danielsamfdo">@danielsamfdo on dev.to</a> for the next part — tomorrow, tools and MCP in ADK: giving agents hands.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/adk_orchestration.ipynb">adk_orchestration.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

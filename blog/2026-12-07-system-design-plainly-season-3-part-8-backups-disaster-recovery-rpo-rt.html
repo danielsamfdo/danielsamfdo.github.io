@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 3, Part 8: Backups & Disaster Recovery: RPO/RTO Arithmetic | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 3, Part 8: Backups & Disaster Recovery: RPO/RTO Arithmetic</h1>
+<div class="meta">2026-12-07 &middot; System design (Season 3, Part 8 — backups & DR: RPO/RTO arithmetic)</div>
+<article class="post">
+<p>Your database is gone. Not slow, not degraded — gone. The disk died, the region went dark, or ransomware encrypted everything at 3 a.m. Two numbers decide how bad your morning is: <strong>RPO</strong>, how much data you can afford to lose, and <strong>RTO</strong>, how long you can afford to be down. Both are business decisions written as engineering targets, and both can be turned into dollars before the disaster happens. This post does the arithmetic.</p>
+<p>This is Season 3, Part 8 of System Design, Plainly — the series that explains one distributed-systems concept per post, with concrete numbers. Every figure below is recomputed in the companion notebook.</p>
+<h2>The ELI5 version</h2>
+<p>Imagine your shop's ledger is a notebook. Every hour you photocopy the notebook and lock the copy in a safe across town. If the shop burns down, you lose everything written since the last photocopy — that's your <strong>RPO</strong> (Recovery Point Objective): the last 60 minutes, say. Then you drive across town, get the copy, rewrite the lost hour from memory and receipts, and reopen — that's your <strong>RTO</strong> (Recovery Time Objective): the 2 hours the shop stays closed.</p>
+<p>Two dials, two costs. Photocopy every 5 minutes and you lose almost nothing — but you pay someone to photocopy all day. Keep a second shop across town, fully stocked and staffed, and you reopen in minutes — but you pay rent on a shop that earns nothing. RPO and RTO are not technical facts. They are the prices you agreed to pay for two different kinds of safety.</p>
+<h2>The two numbers, defined with money attached</h2>
+<ul>
+<li><strong>RPO</strong> looks <em>backwards</em> from the disaster to the last good copy. Everything written in that gap is lost. A nightly backup means a worst-case RPO of 24 hours: crash at 11:59 p.m. and you lose the whole day.</li>
+<li><strong>RTO</strong> looks <em>forwards</em> from the disaster to the moment users can work again. Restore time + validation time + DNS / traffic cutover. A 4-hour RTO on a service worth $100,000 an hour is $400,000 of direct revenue exposure — before penalties, churn, and the recovery team's overtime.</li>
+</ul>
+<p>The cost of one incident is, to first order:</p>
+<p><strong>Cost = (RPO × data value per hour) + (RTO × revenue per hour)</strong></p>
+<p>And the expected annual cost multiplies that by how often disasters happen:</p>
+<p><strong>Expected annual loss = P(disaster per year) × incident cost</strong></p>
+<p>That is the whole budgeting argument. If a 1-hour RPO costs $50,000 a year in backup infrastructure and saves you $400,000 of expected loss, buy it. If it saves $5,000, don't. Most teams never do this multiplication — they pick "nightly backups" because everyone picks nightly backups, and discover the price of that default during their first real outage.</p>
+<p><img alt="RPO and RTO on a disaster timeline" src="assets/dr_timeline.png" /></p>
+<h2>How much does downtime actually cost?</h2>
+<p>The numbers are not small, and they keep growing. Splunk and Oxford Economics surveyed 2,000 executives for their 2026 study and put unplanned downtime across the Global 2000 at <strong>$600 billion a year</strong> — up 50% in two years — averaging around <strong>$15,000 per minute</strong>, with a single incident associated with a 3.4% stock-price decline. ITIC's 2024 survey found <strong>41% of enterprises put one hour of downtime between $1 million and more than $5 million</strong>.</p>
+<p>But the number that should change how you plan is this one: teams meet their defined RTO on mission-critical applications only about <strong>64% of the time</strong>. If the plan says 4 hours and recovery actually takes 12, the real exposure is 3× the number you showed the board. And around <strong>18% of ransomware victims took longer than a month to recover in 2025</strong> — a plan priced in hours meeting an event that delivers weeks.</p>
+<p>So an RTO is a prediction, not a promise — until recovery has been proved against the <em>current</em> environment, in a rehearsal, with the <em>current</em> data size. An untested RTO is a guess with a logo on it.</p>
+<h2>Backup frequency sets RPO — the arithmetic</h2>
+<p>Worst-case data loss equals the backup interval. The expected loss is half the interval (disasters strike uniformly at random between backups, on average). For a shop doing 40 orders an hour at $800 average order value:</p>
+<table>
+<thead>
+<tr>
+<th>Backup every…</th>
+<th>Worst-case RPO</th>
+<th>Expected data lost</th>
+<th>Expected value lost</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>24 hours (nightly)</td>
+<td>24 h</td>
+<td>12 h = 480 orders</td>
+<td>$384,000</td>
+</tr>
+<tr>
+<td>6 hours</td>
+<td>6 h</td>
+<td>3 h = 120 orders</td>
+<td>$96,000</td>
+</tr>
+<tr>
+<td>1 hour</td>
+<td>1 h</td>
+<td>30 min = 20 orders</td>
+<td>$16,000</td>
+</tr>
+<tr>
+<td>5 minutes</td>
+<td>5 min</td>
+<td>2.5 min ≈ 2 orders</td>
+<td>$1,333</td>
+</tr>
+<tr>
+<td>continuous replication</td>
+<td>seconds</td>
+<td>~0</td>
+<td>~$0</td>
+</tr>
+</tbody>
+</table>
+<p>Each step down the table costs more: more snapshots, more storage, more write amplification on the primary. The optimal frequency is where the marginal cost of backing up more often equals the marginal expected loss avoided — the notebook solves this for a workload with $2,000/hour of data value, a 20% annual disaster probability, and $0.50 per backup, and the optimum lands at a backup every ~6 hours, not hourly and not continuous. Your workload's optimum will differ; the point is that there <em>is</em> an optimum, and "nightly" is almost never it.</p>
+<p><img alt="Backup frequency vs expected loss" src="assets/dr_rpo_curve.png" /></p>
+<h2>RTO is a restore-time budget — and restores are slow</h2>
+<p>RTO decomposes into pieces you can measure separately:</p>
+<p><strong>RTO = detect + decide + restore + validate + cutover</strong></p>
+<p>The restore piece is where most plans quietly fail, because restore throughput is much slower than backup throughput. A 10 TB database restoring at 500 MB/s takes 5.7 hours <em>before</em> validation — and that assumes the restore target is warm, the network is uncongested, and nobody else is restoring at the same time. At 100 MB/s (a throttled cross-region pull), it's 28.4 hours. Your RTO is not your backup vendor's marketing number; it's your data size divided by your <em>actual</em> restore throughput, plus the validation your compliance team insists on.</p>
+<p>Three RTO traps, each worth a line in your runbook:</p>
+<ol>
+<li><strong>The cold-start trap.</strong> The standby database doesn't exist until you create it. Provisioning, schema creation, and warming caches add hours that no backup schedule accounts for. A warm standby (replicated, running, just not serving traffic) cuts RTO from hours to minutes — at the cost of paying for a second system.</li>
+<li><strong>The validation trap.</strong> Restoring is not recovering. You must verify the data is <em>correct</em> — not just present — before you cut traffic over. Corruption that was backed up faithfully restores faithfully. Budget 30–60 minutes of checks, and rehearse them.</li>
+<li><strong>The last-backup trap.</strong> The most recent backup is the one most likely to be corrupt, incomplete, or encrypted by the same ransomware that took the primary — because it was written most recently, by the same pipeline, with the same credentials. The 3-2-1 rule exists for this: <strong>3 copies, on 2 different media, 1 off-site</strong> — and the off-site copy must be immutable (object lock / WORM), or it isn't a backup, it's a second copy of the problem.</li>
+</ol>
+<p><img alt="RTO budget: where the hours go" src="assets/dr_rto_budget.png" /></p>
+<h2>The protection ladder — what each RPO/RTO buys</h2>
+<table>
+<thead>
+<tr>
+<th>Approach</th>
+<th>Typical RPO</th>
+<th>Typical RTO</th>
+<th>What you pay</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Nightly backup</td>
+<td>24 h</td>
+<td>24 h+</td>
+<td>storage only</td>
+</tr>
+<tr>
+<td>Frequent snapshots</td>
+<td>15 min – 24 h</td>
+<td>4 – 24 h</td>
+<td>snapshot storage + automation</td>
+</tr>
+<tr>
+<td>Continuous replication</td>
+<td>seconds – minutes</td>
+<td>hours (restore still needed)</td>
+<td>replication lag monitoring, second site</td>
+</tr>
+<tr>
+<td>Warm standby / DRaaS</td>
+<td>seconds – minutes</td>
+<td>15 min – 4 h</td>
+<td>a second system, idle but running</td>
+</tr>
+<tr>
+<td>Synchronous replication</td>
+<td>zero</td>
+<td>minutes</td>
+<td>latency on every write + second site</td>
+</tr>
+<tr>
+<td>Active-active</td>
+<td>zero</td>
+<td>&lt; 15 min</td>
+<td>two full systems + conflict handling (see Part 9)</td>
+</tr>
+</tbody>
+</table>
+<p><img alt="The protection ladder: RPO and RTO per approach" src="assets/dr_ladder.png" /></p>
+<p>Note the asymmetry: replication fixes RPO, not RTO. Copying data continuously means you lose almost nothing — but you still have to <em>start</em> the service somewhere, validate, and cut traffic over. Teams that buy replication and declare victory on disaster recovery have fixed the wrong number. And synchronous replication (RPO = 0) taxes <em>every</em> write with a cross-site round trip — the write-conflict problem from Part 9 is the price of the last mile to zero.</p>
+<p>The availability arithmetic ties it together: 99.9% uptime ("three nines") allows <strong>8.76 hours of downtime a year</strong>. A single 12-hour outage — the median outcome when a 4-hour RTO is missed 36% of the time — blows the whole year's budget in one incident. Your RTO and your availability SLO are the same number wearing different clothes.</p>
+<h2>Why it breaks</h2>
+<p>Backups fail in four predictable ways, and three of them are human:</p>
+<ul>
+<li><strong>Nobody tested the restore.</strong> The backup job is green every night for two years. The restore has never been run. When it is finally run, the credentials expired, the runbook references a decommissioned host, and the backup format needs a library version nobody has. Test restores quarterly; the first test will be embarrassing, which is the point.</li>
+<li><strong>The backup was in the blast radius.</strong> Same account, same region, same credentials as the primary. Ransomware encrypts the backups first — it's the first thing modern ransomware does. Immutability and separate credentials are not optional extras.</li>
+<li><strong>The RPO was measured in snapshots, the loss in transactions.</strong> A snapshot every hour sounds like a 1-hour RPO — until you learn the snapshot only covers the database, not the queue, the object store, or the search index. Data loss is measured across the <em>system</em>, and the system is wider than the database.</li>
+<li><strong>Recovery was a hero, not a procedure.</strong> One engineer knows how to restore; they're on holiday. Write the runbook so a stranger can follow it at 3 a.m., then make a stranger follow it in a rehearsal.</li>
+</ul>
+<h2>Takeaways</h2>
+<ol>
+<li><strong>RPO and RTO are money, not technology.</strong> Incident cost = (RPO × data value/hour) + (RTO × revenue/hour). Do the multiplication before you pick the numbers.</li>
+<li><strong>Backup frequency sets RPO; restore throughput sets RTO.</strong> A 10 TB database at 500 MB/s needs 5.6 hours to restore — before validation. Measure your real restore speed.</li>
+<li><strong>Replication fixes RPO, not RTO.</strong> You still have to start the service, validate, and cut over. Warm standby is what buys minutes.</li>
+<li><strong>Your RTO is a prediction until rehearsed.</strong> Teams meet RTO ~64% of the time; 18% of ransomware victims took over a month in 2025. Rehearse quarterly.</li>
+<li><strong>3-2-1, immutable, off-site.</strong> Three copies, two media, one off-site — and the off-site copy must be immutable, or ransomware eats it too.</li>
+</ol>
+<p><em>Follow <a href="https://dev.to/danielsamfdo">@danielsamfdo on dev.to</a> for the next part — Part 9, multi-region active-active and the write-conflict problem.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/rpo_rto_arithmetic.ipynb">rpo_rto_arithmetic.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
