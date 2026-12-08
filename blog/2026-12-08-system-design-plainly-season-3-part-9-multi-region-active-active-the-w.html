@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 3, Part 9: Multi-Region Active-Active: The Write-Conflict Problem | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 3, Part 9: Multi-Region Active-Active: The Write-Conflict Problem</h1>
+<div class="meta">2026-12-08 &middot; System design (multi-region active-active write conflicts) — Season 3, Part 9</div>
+<article class="post">
+<p>Two databases, one in Virginia and one in Frankfurt, both taking writes. A user in Berlin updates her profile; a user in Boston updates the same profile — the same record, the same second. Neither region has heard about the other's write yet. Both writes succeed locally. And now the system owns a contradiction: two versions of one truth, and no referee. That contradiction has a name — a <strong>write conflict</strong> — and how you resolve it decides whether your multi-region database is a feature or a data-loss machine.</p>
+<p>This is Season 3, Part 9. Part 8 did backups and disaster recovery — RPO/RTO arithmetic for when a region dies. Today the region doesn't die. It disagrees.</p>
+<h2>The ELI5 version</h2>
+<p>Two siblings share one shopping list, but each has their own paper copy. One is at home, one is at the store. Both add milk at the same time — fine, the list just has milk twice. But one crosses off eggs while the other adds eggs. Now the copies disagree, and there is no original to check against. Last-write-wins throws away whichever edit has the earlier timestamp — which might be the eggs. A CRDT list is different: each person only adds stickers with their initials, and merging just combines all the stickers. Nothing is lost no matter who merges first. The whole of active-active design is choosing, per record, whether you're using paper copies, timestamps, or stickers.</p>
+<h2>The conflict, precisely</h2>
+<p>A conflict needs two writes to the <strong>same key</strong> landing within one <strong>replication lag</strong> of each other. If writes to a key arrive at rate λ per second and the lag is L seconds, the chance a given write collides is <code>1 − exp(−λ·L)</code>. The arithmetic is brutal in both directions:</p>
+<p><img alt="Conflict probability vs write rate" src="assets/aa_conflict_prob.png" /></p>
+<ul>
+<li>User profile, 1 write/min, 300 ms lag: <strong>0.5%</strong> of writes collide (~7/day)</li>
+<li>Shopping cart, 1 write/s, 300 ms lag: <strong>25.9%</strong> (~22,000/day)</li>
+<li>Hot product inventory, 10 writes/s: <strong>95%</strong> at 300 ms lag, <strong>39%</strong> at 50 ms lag</li>
+<li>Leaderboard counter, 100 writes/s: <strong>~100%</strong> — effectively every write collides</li>
+</ul>
+<p>Two lessons fall out. First, conflicts are a property of your <strong>hottest key</strong>, not your average one — the profile table can run active-active for years without a collision while the inventory row collides on every write. Second, cutting replication lag from 300 ms to 50 ms more than halves the collision rate on a hot key. Lag is a conflict knob, not just a freshness metric.</p>
+<h2>Last-write-wins: the silent deleter</h2>
+<p>The default resolution in most multi-region stores is <strong>last-write-wins (LWW)</strong>: attach a wall-clock timestamp, keep the highest, discard the other. It is simple, deterministic, and it silently deletes data. The problem is the clock. Server clocks synchronized by NTP disagree by 5–50 ms across datacenters, and LWW trusts them absolutely. I simulated 100,000 conflicting write pairs: the later real-time write should always win, but a skewed clock can crown the earlier one.</p>
+<p><img alt="LWW loss vs clock skew" src="assets/aa_lww_loss.png" /></p>
+<ul>
+<li>Skew ±20 ms, writes 10 ms apart: the newer write loses <strong>28.1%</strong> of the time</li>
+<li>Skew ±50 ms, writes 10 ms apart: <strong>40.6%</strong></li>
+<li>Skew ±5 ms, writes 1 ms apart: <strong>40.6%</strong> — nearly a coin flip</li>
+<li>Writes 100 ms apart: <strong>0%</strong> at every skew — distance beats drift</li>
+</ul>
+<p>Read the shape of it: LWW is safe exactly when your writes are far apart relative to your clock error, and a coin flip when they're close. And the loss is silent — no error, no log, no conflict to review. The newer write simply never existed. If your data can tolerate silent loss (a "last seen" timestamp, a cache entry), LWW is fine. If it can't (money, inventory, a medical record), LWW is not a resolution strategy; it's a bug with a name.</p>
+<h2>Vector clocks: detection, not resolution</h2>
+<p>A timestamp can't tell whether write B saw write A or the two were concurrent — and that distinction is the whole problem. A <strong>vector clock</strong> can: one counter per region, incremented on every local write, merged by taking the max on receipt. Compare two vectors: if every counter in A is ≤ B's, A happened before B. If each side is ahead somewhere, the writes are <strong>concurrent</strong> — neither saw the other — and only the application can merge them.</p>
+<pre><code>US writes twice, EU writes once without seeing US:  {US: 2, EU: 0} vs {US: 0, EU: 1}  → concurrent
+EU then receives US's state and writes again:       {US: 2, EU: 0} vs {US: 2, EU: 2}  → US happened first
+Both write after the same sync point:               {US: 3, EU: 2} vs {US: 2, EU: 3}  → concurrent
+</code></pre>
+<p>This is what Dynamo-style stores do: detect the conflict with version vectors and hand both versions ("siblings") to the application. Detection without a merge strategy just moves the problem upstairs. If your application has no merge function for that record, vector clocks buy you an honest error instead of a silent loss — which is progress, but not a solution.</p>
+<h2>CRDTs: the data structure that merges itself</h2>
+<p>A <strong>conflict-free replicated data type</strong> is a data structure whose merge operation is commutative, associative, and idempotent — merge in any order, group it any way, merge twice, and every replica converges to the same value. The notebook property-tests all three laws on random states, 2,000 trials each. The workhorse example is the <strong>G-counter</strong>: each region keeps its own slot, and merging takes the max of each slot.</p>
+<p><img alt="CRDT vs LWW on 11 likes" src="assets/aa_crdt_merge.png" /></p>
+<p>Eleven likes, counted in two regions: the US replica sees 8, the EU replica sees 11, and after merging both agree on <strong>11 — zero lost</strong>. The same workload under LWW on a single number ends at 8 or 9: one side's increments are silently dropped. The difference is the data structure, not the database. Counters, sets, and (with more machinery) text sequences merge for free; single-value fields don't. Libraries like Yjs and Automerge power collaborative editors exactly this way.</p>
+<p>The honest limit: most of your data is not a counter. A user's name, an order total, a shipping address — there is no CRDT that merges two different names into the right one. For those records you need one of the other two answers: LWW if loss is tolerable, or application-level merge if it isn't.</p>
+<h2>Why bother: availability and latency</h2>
+<p>Active-active is usually sold on availability, so here are the nines in minutes per year: 99.9% allows 526 minutes, 99.99% allows 52.6, 99.999% allows 5.26, 99.9999% allows 0.53. But the real win is latency, and it's the bigger number: a local write takes ~2 ms; a US→EU round trip is ~90 ms; US→APAC ~160 ms. Active-active means every user writes locally, at local speed, with no region down for anyone. That is the business case — availability is the bonus.</p>
+<p><img alt="Availability and latency" src="assets/aa_availability.png" /></p>
+<h2>The cheap fix: home-region routing</h2>
+<p>Before you reach for CRDTs, try the routing rule. Give each record a <strong>home region</strong> and send its writes there; other regions serve reads or proxy the write. Measured on a hot key (5 writes/s, 300 ms lag), the conflict rate falls with the share of writes that stay home: 50% affinity → <strong>38.9%</strong> of writes conflict; 80% → <strong>15.4%</strong>; 90% → <strong>7.5%</strong>; 95% → <strong>3.8%</strong>; 100% → <strong>0%</strong>. It turns a distributed-systems problem back into a routing rule, and it works for every data type, not just CRDT-friendly ones. The catch is the one you'd expect: a user who moves, or a record whose home is the wrong region, pays a cross-region write — which is exactly the latency you were avoiding. Most systems end up here: home-region routing by default, CRDTs for the handful of records that genuinely need concurrent writes, LWW for the data that can afford to lose.</p>
+<h2>Why it breaks</h2>
+<p>Active-active breaks in four ways, and each one is a different post-mortem:</p>
+<ol>
+<li><strong>Silent loss under LWW.</strong> The 28% number above, in production, looks like "the user's edit just didn't save" — unreproducible, intermittent, and blamed on the frontend for weeks.</li>
+<li><strong>Broken uniqueness.</strong> Two regions can both create user <code>priya</code> or order ID 1001. Auto-increment IDs and unique constraints don't survive multi-leader replication; you need UUIDs or region-prefixed keys.</li>
+<li><strong>The merge that never converges.</strong> Two replicas with different merge logic, or a CRDT implemented slightly differently on each side, diverge forever. Convergence is a property of the code, not the database.</li>
+<li><strong>The conflict storm.</strong> A hot key under active-active doesn't just conflict — it conflicts on nearly every write, and every conflict costs a merge, a retry, or a support ticket. The system gets slower exactly when it's busiest.</li>
+</ol>
+<h2>The interview angle</h2>
+<p>"Design a multi-region active-active database" is a system-design interview staple, and the grading rubric is the structure of this post: start with the conflict rate (rate × lag, hottest key), name the resolution per data type (CRDT for counters/sets, LWW where loss is tolerable, application merge where it isn't), add vector clocks for detection, and finish with home-region routing as the pragmatic default. The answer that fails is the one that picks a single strategy for all data. The answer that passes says: <em>it depends on the record</em>, and then shows the numbers.</p>
+<h2>Takeaways</h2>
+<ol>
+<li><strong>Conflicts are rate × lag.</strong> At 1 write/min/key and 300 ms lag, ~0.5% of writes collide; at 100 writes/s/key, ~100% do. Measure your hottest key, not your average one.</li>
+<li><strong>LWW silently deletes data</strong> whenever clock skew exceeds the gap between two writes — at ±20 ms skew and 10 ms-apart writes, the newer write loses ~28% of the time.</li>
+<li><strong>Vector clocks detect; CRDTs resolve.</strong> Detection without a merge strategy just moves the problem to the application. Counters and sets merge for free; single-value fields don't — pick the data structure before you pick the database.</li>
+<li><strong>Home-region routing is the cheapest fix.</strong> It turns a distributed-systems problem back into a routing rule, and it works for every data type, not just CRDT-friendly ones.</li>
+</ol>
+<p>Next in Season 3, Part 10 — the finale: <strong>CRDTs: data structures that merge themselves.</strong> We'll go deeper than today's sketch: PN-counters, LWW-element-sets, and the text CRDTs behind every collaborative editor.</p>
+<p><em>Follow along on dev.to — <a href="https://dev.to/danielsamfdo">@danielsamfdo</a> — for the next part.</em></p>
+<p><em>Honesty note: conflict probabilities are the Poisson closed form <code>1 − exp(−λ·L)</code>; LWW loss rates, CRDT merge laws, and home-affinity rates are toy simulations from the companion notebook (100,000 LWW pairs, 2,000 CRDT property trials, 20,000 routing trials, seeded) — illustrations of the mechanism, not production telemetry. Latency figures (2 ms local, ~90 ms US→EU, ~160 ms US→APAC) are typical cloud numbers. Availability minutes are exact arithmetic.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/active_active_conflicts.ipynb">active_active_conflicts.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

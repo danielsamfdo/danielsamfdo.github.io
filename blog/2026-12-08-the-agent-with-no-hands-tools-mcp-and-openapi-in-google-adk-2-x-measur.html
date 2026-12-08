@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Agent With No Hands: Tools, MCP, and OpenAPI in Google ADK 2.x, Measured | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>The Agent With No Hands: Tools, MCP, and OpenAPI in Google ADK 2.x, Measured</h1>
+<div class="meta">2026-12-08 &middot; GDE #20 / ADK tools & MCP (google-adk 2.13.0, mcp 2.3.0)</div>
+<article class="post">
+<p>An agent without tools is a chatbot with opinions. It can reason about a refund, draft the apology email, and explain the return policy — but it cannot issue the refund. The model is the brain; tools are the hands. Google's Agent Development Kit gives you three ways to attach hands in ADK 2.x: plain Python <strong>function tools</strong>, <strong>OpenAPI toolsets</strong>, and <strong>MCP toolsets</strong>, plus a shelf of built-ins. They look interchangeable in the docs. They are not. I installed <code>google-adk</code> 2.13.0, built all three against the same toy order-support agent, and measured what each one costs in prompt tokens, round trips, and failure modes. Every number below is recomputed in the companion notebook.</p>
+<p>This is GDE post #20, the third post of the ADK lane. Post #18 put agents as code on ADK 2.0's Workflow Runtime; post #19 measured the three orchestration shapes. Today the agents finally touch something.</p>
+<h2>The ELI5 version</h2>
+<p>Think of a chef. The chef is the model: it decides what to cook. But a chef with no hands can't chop, can't stir, can't plate. Tools are the hands — and ADK sells you three kinds. <strong>Function tools</strong> are your own hands: a Python function you wrote, wrapped so the model can call it. <strong>OpenAPI toolsets</strong> are a catering contract: you hand ADK a REST API's spec, and every endpoint becomes a tool with zero wrapper code. <strong>MCP toolsets</strong> are hired hands from another kitchen: a separate server process, speaking the Model Context Protocol, whose tools appear in your agent as if they were local. Built-ins — <code>google_search</code>, code execution, memory — are the house tools that come with the kitchen.</p>
+<p>The question is never "which one works." All three work. The question is what each one charges you, and where it breaks.</p>
+<h2>The three layers, precisely</h2>
+<p><strong>Function tools</strong> are the default. Any typed, documented Python function becomes a tool: the function name becomes the tool name, the docstring becomes the description the model sees. In ADK 2.x, <code>LlmAgent</code> wraps bare callables automatically; you wrap manually with <code>FunctionTool(func=...)</code> only when you need options like <code>require_confirmation=True</code>. A tool can take a <code>ToolContext</code> parameter and get the full session <code>Context</code> — state, artifacts, the lot.</p>
+<p><strong>OpenAPI toolsets</strong> parse a spec and generate one tool per operation. I fed a 3-endpoint shipping API spec to <code>OpenAPIToolset</code> and got exactly 3 tools — <code>get_shipment</code>, <code>create_shipment</code>, <code>cancel_shipment</code> — with no wrapper code at all. Two gotchas, both verified: <code>get_tools()</code> is async in 2.x, and operation IDs come back lowercased (<code>getShipment</code> became <code>get_shipment</code>).</p>
+<p><strong>MCP toolsets</strong> connect to any MCP server. The canonical shape, verified against 2.13.0:</p>
+<pre><code class="language-python">from google.adk.tools import McpToolset
+from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
+from mcp import StdioServerParameters
+
+fs_tools = McpToolset(
+    connection_params=StdioConnectionParams(
+        server_params=StdioServerParameters(command=&quot;npx&quot;, args=[&quot;-y&quot;, &quot;some-mcp-server&quot;]),
+        timeout=5.0,
+    ),
+    tool_filter=[&quot;read_file&quot;, &quot;list_directory&quot;],  # expose only what the agent needs
+)
+</code></pre>
+<p>One import-path gotcha: several guides import <code>StdioConnectionParams</code> from <code>google.adk.tools.mcp_tool</code>. In 2.13.0 it lives in <code>google.adk.tools.mcp_tool.mcp_session_manager</code> — the old path raises <code>ImportError</code>. The toolset also takes <code>SseConnectionParams</code> and <code>StreamableHTTPConnectionParams</code> for remote servers, plus <code>auth_scheme</code>/<code>auth_credential</code> for OAuth or API-key auth, and <code>require_confirmation</code>, which can be a bool or a predicate applied to every tool the server exposes.</p>
+<p><img alt="Same job, three schema prices" src="assets/adk_schema_prices.png" /></p>
+<h2>The tool tax: every tool costs prompt tokens on every turn</h2>
+<p>Here is the number nobody puts in the README. The model receives every tool's name, description, and JSON parameter schema in its prompt — on every turn, whether it calls the tool or not. I measured the generated declarations for three real function tools: <code>get_order_status</code> costs 479 characters (~120 tokens), <code>refund_order</code> 717 (~179), <code>search_orders</code> 577 (~144). Three tools total ~443 tokens per turn. Extrapolate at the same average schema size:</p>
+<p><img alt="The tool tax" src="assets/adk_tool_tax.png" /></p>
+<ul>
+<li>10 tools → ~1,478 tokens/turn (~$1,847 per million turns at flash-style $1.25/M input)</li>
+<li>40 tools → ~5,910 tokens/turn (~$7,388 per million turns)</li>
+<li>80 tools → ~11,820 tokens/turn (~$14,775 per million turns)</li>
+</ul>
+<p>At 80 tools the schema alone is longer than most user prompts. That is the real cost of the "just expose everything" agent: not the tool calls, but the menu. The fixes are the boring ones — short descriptions (the description <em>is</em> prompt tokens), <code>tool_filter</code> on MCP toolsets to expose only the tools a given agent needs, and splitting one mega-agent into several small ones. The same job measured across all three layers came out at 479 chars (FunctionTool), 336 (OpenAPI), and 497 (MCP) — the difference is description verbosity, not the layer. Write short descriptions; the model doesn't need your life story.</p>
+<h2>MCP, for real: a local server over stdio</h2>
+<p>Docs examples are easy to skim past. So the notebook runs a real MCP server — a two-tool order server built on the <code>mcp</code> SDK's <code>MCPServer</code>, writing to a temp file — and connects a real ADK <code>McpToolset</code> to it over stdio. Measured on this machine:</p>
+<p><img alt="MCP round-trip latency" src="assets/adk_mcp_roundtrip.png" /></p>
+<ul>
+<li>Discover 2 tools (spawn server + list): <strong>~930 ms</strong></li>
+<li>Initialize a session: <strong>~917 ms</strong></li>
+<li>One tool call (<code>get_order_status</code>, "ORD-1042: shipped, $89.99"): <strong>6 ms</strong></li>
+</ul>
+<p>Read that twice. Discovery costs ~150× what a call costs. The server spawn and handshake dominate; the JSON-RPC call itself is noise. The operational consequence: never create a toolset per request. Create it once, keep it alive for the agent's lifetime, and call <code>Runner.close()</code> (or <code>await toolset.close()</code>) when you're done. A per-turn toolset would add a full second to every turn; a long-lived one amortizes it to nothing.</p>
+<h2>Confirmation gating: the price of a human in the loop</h2>
+<p><code>require_confirmation=True</code> makes the agent stop and ask before the tool runs. It's the right call for anything that moves money or mutates state — and it has a price measured in three currencies. For a support agent doing 1,000 refunds a month:</p>
+<p><img alt="Confirmation gating cost" src="assets/adk_confirmation_cost.png" /></p>
+<ul>
+<li>Extra model time: <strong>33 minutes/month</strong> (one extra round trip per call)</li>
+<li>Extra tokens: <strong>$2.00/month</strong> — effectively free</li>
+<li>Human review: <strong>8.3 hours/month, ~$208</strong> at $25/h staffed — the real price</li>
+<li>Ungated risk: one bad refund in 1,000 at a $90 average is <strong>$90 of expected loss per bad call</strong></li>
+</ul>
+<p>The tokens are a rounding error; the human queue is the budget line. So gate narrowly: refunds, deletes, sends — the verbs that move money or state. Leave reads ungated. And note that ADK lets you gate a whole MCP toolset with one flag, or a single <code>FunctionTool</code> with <code>require_confirmation=True</code> — the granularity is yours to choose, and the cost model above says the granularity is the whole decision.</p>
+<h2>How it breaks: one failure mode per layer</h2>
+<p>This is the real selection criterion, and it's not in any table:</p>
+<ul>
+<li><strong>Function tools fail in your code.</strong> A bug, a bad import, an unhandled exception — visible in your stack traces, fixable in your repo. The most debuggable layer.</li>
+<li><strong>OpenAPI tools fail at the network.</strong> The spec was fine; the API is down, slow, or changed its contract. Your retry and timeout policy is the tool's reliability.</li>
+<li><strong>MCP tools fail at the server process.</strong> The server can crash, hang, be the wrong version, or speak a subtly different protocol version than your client expects. (In this build I hit exactly that: the <code>mcp</code> 2.x SDK renamed <code>FastMCP</code> to <code>MCPServer</code>, and a mixed v1/v2 install broke the client in ways that looked like a server bug.) The process boundary is the failure boundary — monitor it like one.</li>
+<li><strong>Built-ins fail at the model.</strong> <code>google_search</code> and code execution are model-gated capabilities, not code you control; when the model declines or the capability is unavailable, there is no fallback in your code.</li>
+</ul>
+<p>Pick the layer whose failure you can observe and retry. That sentence, more than any feature list, is how you choose.</p>
+<h2>The decision table</h2>
+<table>
+<thead>
+<tr>
+<th>Layer</th>
+<th>When it wins</th>
+<th>Cost you pay</th>
+<th>Failure lives in</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>FunctionTool</td>
+<td>business logic you own</td>
+<td>schema tokens, one tool at a time</td>
+<td>your code</td>
+</tr>
+<tr>
+<td>OpenAPIToolset</td>
+<td>a REST API already exists</td>
+<td>spec verbosity in the schema</td>
+<td>the network</td>
+</tr>
+<tr>
+<td>McpToolset</td>
+<td>tools live outside your codebase</td>
+<td>~1 s discovery, process boundary</td>
+<td>the server process</td>
+</tr>
+<tr>
+<td>Built-ins</td>
+<td>Google-side capability</td>
+<td>none in your code</td>
+<td>the model</td>
+</tr>
+</tbody>
+</table>
+<h2>Takeaways</h2>
+<ol>
+<li><strong>Tools are prompt tokens.</strong> Three tools cost ~443 tokens per turn; 80 cost ~11,820. Short descriptions and <code>tool_filter</code> are cost controls, not style choices.</li>
+<li><strong>MCP discovery is ~930 ms; a call is 6 ms.</strong> Create toolsets once per agent lifetime, never per request.</li>
+<li><strong>Gate what moves money.</strong> Confirmation costs $2/month in tokens and $208/month in human time — gate the verbs that mutate state, leave reads alone.</li>
+<li><strong>Choose by failure mode.</strong> Function tools fail in your code, OpenAPI at the network, MCP at the process boundary. Pick the failure you can see and retry.</li>
+</ol>
+<p>Tomorrow, post #21: sessions, state, and memory in ADK — what your agent remembers, and what it only pretends to.</p>
+<p><em>Honesty note: verified against <code>google-adk</code> 2.13.0 and <code>mcp</code> 2.3.0 on Dec 8, 2026. No model calls were made in the notebook — tool construction, discovery, and the MCP round trip are all local. Latency and token figures were measured on this machine; your numbers will differ, the ratios should hold. The $1.25/M input price is a flash-tier assumption for the arithmetic, not a quoted rate. The <code>mcp</code> 2.x rename (<code>FastMCP</code> → <code>MCPServer</code>) and the <code>StdioConnectionParams</code> import path are version-specific gotchas verified in this build.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/adk_tools_mcp.ipynb">adk_tools_mcp.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
