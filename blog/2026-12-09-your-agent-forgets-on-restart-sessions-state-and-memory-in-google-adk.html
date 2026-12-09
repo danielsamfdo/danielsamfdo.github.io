@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Your Agent Forgets on Restart: Sessions, State, and Memory in Google ADK 2.x, Measured | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>Your Agent Forgets on Restart: Sessions, State, and Memory in Google ADK 2.x, Measured</h1>
+<div class="meta">2026-12-09 &middot; GDE #21 / ADK sessions, state & memory (google-adk 2.13.0 verified live — prefixes, temp: stripped, memory per-user, history quadratic 105x@20 turns)</div>
+<article class="post">
+<p>Your agent remembers the user's name, their order number, and that they prefer Tamil — right up until the container restarts. Then it greets them like a stranger. Nothing crashed, no error was logged; the memory was simply never stored anywhere durable. Google's Agent Development Kit gives you five different places to put what an agent knows, with five different lifetimes, and the default for every one of them forgets on restart. I installed <code>google-adk</code> 2.13.0, verified the scope rules live instead of quoting the docs, and priced the alternative everyone reaches for first — resending the whole conversation history every turn. That one is quadratic, and by turn 20 it costs 105× what injecting state facts costs. Every number below is recomputed in the companion notebook.</p>
+<p>This is GDE post #21, the fourth post of the ADK lane. Post #18 put agents as code on the Workflow Runtime, #19 measured orchestration shapes, #20 gave the agent hands. Today: what the agent remembers between turns, between sessions, and between restarts.</p>
+<h2>The ELI5 version</h2>
+<p>Think of a customer-support rep. Their <strong>notepad for this call</strong> is session state: the ticket number, gone when the call ends. The <strong>sticky note on the monitor</strong> that says "this customer prefers Tamil" is <code>user:</code> state — it survives to the next call. The <strong>whiteboard everyone can see</strong> ("we're closed Sundays") is <code>app:</code> state. The <strong>scratch paper</strong> they throw away mid-sentence is <code>temp:</code> state. And the <strong>filing cabinet</strong> of past calls they can search is long-term memory. Five stores, five lifetimes. The bug that bites everyone: all five are kept in the rep's head by default — <code>InMemorySessionService</code> and <code>InMemoryMemoryService</code> — so when the rep goes home (your container restarts, Cloud Run scales to zero, a deploy rolls), every notepad, sticky note, and filing cabinet goes with them.</p>
+<p><img alt="Five memories, five lifetimes" src="assets/adk_memory_layers.png" /></p>
+<h2>The five stores, precisely</h2>
+<p>A <strong>session</strong> is one conversation: an ordered list of events (user messages, model replies, tool calls, tool results) plus a <strong>state</strong> dictionary of key-value facts. Tools read and write state through <code>ToolContext</code>; instructions can inject state values into the prompt. The key's prefix sets the scope, and I verified each rule against 2.13.0 rather than trusting the table in the docs:</p>
+<p><img alt="State prefixes, verified" src="assets/adk_prefix_scope.png" /></p>
+<ul>
+<li><code>ticket</code> (no prefix) — this session only. A new session for the same user does not see it.</li>
+<li><code>user:lang</code> — every session of that user. Set it to <code>"ta"</code> in one session, the next session inherits <code>"ta"</code>; another user does not.</li>
+<li><code>app:version</code> — every session of every user.</li>
+<li><code>temp:scratch</code> — never persisted at all. It is stripped on create and on state-delta; it exists only inside one invocation.</li>
+</ul>
+<p>That last one is the gotcha: <code>temp:</code> values don't survive even to the next turn, let alone the next session. And the bigger gotcha sits underneath all four: <strong>prefixes set scope, not durability.</strong> With <code>InMemorySessionService</code>, even <code>app:</code> state vanishes on restart — the notebook's restart test creates a fresh service and asserts the state is <code>{}</code>. Scope answers "who can see it"; the service you plug in answers "does it survive."</p>
+<p>The three session services: <code>InMemorySessionService</code> (dev and tests), <code>DatabaseSessionService</code> (your SQL database — SQLite, MySQL, Postgres via SQLAlchemy; needs <code>pip install google-adk[db]</code>, and importing it without the extra raises a clean <code>ImportError</code> telling you so, verified), and <code>VertexAiSessionService</code> (managed, on Agent Engine). Same interface, three durability stories.</p>
+<h2>The quadratic bill: history is not memory</h2>
+<p>The lazy way to give an agent memory is to resend the entire conversation history on every turn and let the model re-read it. It works, and the bill is quadratic: each turn adds ~500 tokens (a user message plus a model reply, a stated model — plug in your own) and every later turn pays for them again.</p>
+<p><img alt="History is quadratic, state is linear" src="assets/adk_history_quadratic.png" /></p>
+<ul>
+<li>5 turns: 7,500 cumulative input tokens vs 250 for 50 tokens of injected state — <strong>30×</strong></li>
+<li>20 turns: 105,000 vs 1,000 — <strong>105×</strong></li>
+<li>50 turns: 637,500 vs 2,500 — <strong>255×</strong></li>
+<li>100 turns: 2,525,000 vs 5,000 — <strong>505×</strong></li>
+</ul>
+<p>At turn 100 the history alone is 50,000 tokens of input on that single turn. This is why long agent conversations get slow and expensive in a way that feels sudden: the cost per turn grows linearly, so the total grows as the square. State injection is the fix for facts — ticket, language, plan tier, workflow step — because a fact costs the same 50 tokens on turn 100 as on turn 1. History is for what the model needs to <em>read</em>; state is for what it needs to <em>know</em>. Compaction (ADK has an experimental <code>EventsCompactionConfig</code>) is the middle path for history you can't drop, but it is still summarization loss traded against a quadratic bill.</p>
+<h2>Long-term memory: search, don't resend</h2>
+<p>State answers "what do we know right now." Memory answers "what did this user tell us last week." You add a finished session to a <code>MemoryService</code> (<code>add_session_to_memory</code>), and later sessions search it (<code>search_memory</code>, or the <code>load_memory</code> / <code>preload_memory</code> tools). I verified the local version end to end: store a session where the user said "my order ORD-1042 is late, I prefer Tamil," search from a new session for "ORD-1042 late," get exactly that event back — and a different user searching the same query gets zero hits. Memory is scoped per user, as it must be.</p>
+<p>The two implementations differ in what they store. <code>InMemoryMemoryService</code> stores raw events and does keyword search — fine for local development, gone on restart. <code>VertexAiMemoryBankService</code> uses Vertex AI Memory Bank, which runs a Gemini model over the session to extract durable facts ("prefers Tamil," "order ORD-1042 was late") and stores those, retrievable semantically. The token arithmetic is the argument:</p>
+<p><img alt="Raw vs extracted memory" src="assets/adk_raw_vs_extracted.png" /></p>
+<p>A 20-turn raw session is ~10,000 tokens. Five extracted facts at ~20 tokens each are 100. Remembering everything costs <strong>100×</strong> remembering the facts — and that ratio is paid again every time retrieved memory is injected into a prompt. Extraction is not a nice-to-have; it is what makes cross-session memory affordable. The price is fidelity: an extractor decides what was worth keeping, and it will occasionally decide wrong. Raw storage never forgets and never scales; extracted storage scales and sometimes forgets. Pick per use case, and say which you picked.</p>
+<h2>How it breaks: four failure modes</h2>
+<ol>
+<li><strong>The restart amnesia.</strong> In-memory services in production. Works in every demo, loses every conversation on the first deploy or scale-to-zero. The fix is one constructor argument — <code>DatabaseSessionService(db_url=...)</code> or the Vertex service — which is exactly why it gets forgotten.</li>
+<li><strong>The <code>temp:</code> leak that isn't.</strong> Writing a value to <code>temp:</code> and expecting it next turn. It is stripped before persistence, silently. If it must survive the turn, it is session state; if it must survive the session, it is <code>user:</code> state.</li>
+<li><strong>The quadratic surprise.</strong> A support agent that costs pennies at turn 5 and dollars at turn 80, because history resend is O(n²). Move facts to state, compact or window the history, and watch cumulative tokens, not per-turn tokens.</li>
+<li><strong>The cross-user leak.</strong> Putting a per-user fact in <code>app:</code> state (visible to everyone) or searching memory without the user scope. The notebook asserts the isolation holds when you use the prefixes correctly; nothing stops you from using them incorrectly. Treat <code>app:</code> as public.</li>
+</ol>
+<h2>The decision table</h2>
+<table>
+<thead>
+<tr>
+<th>Store</th>
+<th>Lifetime</th>
+<th>Survives restart?</th>
+<th>Put here</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>temp:</code> state</td>
+<td>one invocation</td>
+<td>no</td>
+<td>intermediate tool results</td>
+</tr>
+<tr>
+<td>session state</td>
+<td>one conversation</td>
+<td>only with DB/Vertex service</td>
+<td>ticket, workflow step</td>
+</tr>
+<tr>
+<td><code>user:</code> state</td>
+<td>all of one user's sessions</td>
+<td>only with DB/Vertex service</td>
+<td>language, preferences</td>
+</tr>
+<tr>
+<td><code>app:</code> state</td>
+<td>everyone</td>
+<td>only with DB/Vertex service</td>
+<td>config, announcements</td>
+</tr>
+<tr>
+<td>Memory Bank</td>
+<td>until deleted</td>
+<td>yes (managed)</td>
+<td>searchable past facts</td>
+</tr>
+<tr>
+<td>Artifacts</td>
+<td>versioned files</td>
+<td>depends on artifact service</td>
+<td>reports, uploads, images</td>
+</tr>
+</tbody>
+</table>
+<h2>Takeaways</h2>
+<ol>
+<li><strong>Five stores, five lifetimes.</strong> <code>temp:</code> &lt; session &lt; <code>user:</code> &lt; <code>app:</code> &lt; Memory Bank. Verified live on google-adk 2.13.0, including <code>temp:</code> being stripped before it ever persists.</li>
+<li><strong>Prefixes are scope; the service is durability.</strong> In-memory defaults forget everything on restart, <code>app:</code> included. Production means <code>DatabaseSessionService</code> (<code>google-adk[db]</code>) or Vertex AI sessions.</li>
+<li><strong>History resend is quadratic</strong> — 105,000 cumulative tokens by turn 20 vs 1,000 for injected state, a 105× gap that widens every turn. Facts go in state; history is for reading.</li>
+<li><strong>Extracted memory is 100× cheaper than raw</strong> — 100 tokens of facts vs a 10,000-token session — at the price of an extractor occasionally forgetting the wrong thing.</li>
+</ol>
+<p>Tomorrow, post #22: ADK eval — how to test an agent before it embarrasses you, trajectory scoring included.</p>
+<p><em>Honesty note: verified against <code>google-adk</code> 2.13.0 on Dec 9, 2026; no model calls in the notebook — sessions, state deltas, and memory search are all local. Token figures are a stated model (500 tokens/turn of history, 50 tokens of injected state, 20 tokens per extracted fact), not production telemetry — the notebook recomputes every ratio so you can substitute your own numbers. Memory Bank extraction behavior is as documented by Google Cloud; it was not exercised here (no cloud project in this sandbox).</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/adk_sessions_memory.ipynb">adk_sessions_memory.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

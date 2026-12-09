@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 3, Part 10: CRDTs: Data Structures That Merge Themselves | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 3, Part 10: CRDTs: Data Structures That Merge Themselves</h1>
+<div class="meta">2026-12-09 &middot; System design (Season 3, Part 10 finale — CRDTs: merge laws, OR-Set, tombstones, GC)</div>
+<article class="post">
+<p>Two phones edit the same shopping list on a plane, offline, for six hours. One adds milk, removes eggs. The other adds eggs, removes bread. They land, sync, and the lists agree — no server referee, no "conflict" dialog, no lost edits. That is not luck. It is a data structure designed so that merging two divergent copies always produces the same answer, no matter the order, no matter how many times you merge. The structure is a <strong>CRDT</strong> — a conflict-free replicated data type — and it is the finale of Season 3 because it is where data in motion and data at rest finally reconcile: the copy <em>is</em> the database, and convergence is a property of the type, not the network.</p>
+<p>This is Season 3, Part 10. Part 9 did multi-region active-active and met CRDTs as one answer to write conflicts. Today we go inside them: the three merge laws, the four types you'll actually use, and the bill — tombstones and metadata — that convergence charges you.</p>
+<h2>The ELI5 version</h2>
+<p>Two siblings keep copies of a shopping list. The naive list is a single piece of paper each: when they meet, someone has to win, and the loser's edits vanish. A CRDT list works differently. Every item is a sticker with the adder's initials and a serial number. Removing an item doesn't peel the sticker off — it puts a line through it. When the siblings meet, they combine <em>all</em> stickers from both copies and apply <em>all</em> the lines. The result is identical no matter who merges first, and merging twice changes nothing, because a sticker you already have is just a sticker you already have. The catch is visible too: the list only ever grows. Every crossed-out item stays on the paper forever, because a third sibling might still show up with a copy from before the crossing-out. That growing paper is the whole trade-off of this post.</p>
+<h2>The three laws</h2>
+<p>A CRDT merge must be <strong>commutative</strong> (merge A-then-B equals B-then-A), <strong>associative</strong> (grouping doesn't matter), and <strong>idempotent</strong> (merging the same state twice is a no-op). Those three laws are the entire trick: if they hold, replicas that have seen the same updates hold the same value, regardless of delivery order, duplication, or delay. No consensus, no leader, no coordination — which is why CRDTs work offline and across regions where Part 2's Raft would stall.</p>
+<p>The workhorse is the <strong>G-counter</strong> (grow-only counter): each replica owns one slot, increments only its own, and merging takes the max of each slot. The notebook property-tests all three laws on random states, 2,000 trials each — they hold exactly, because max is commutative, associative, and idempotent by construction. Eleven likes counted across two regions merge to 11, zero lost. The same workload stored as a single number under last-write-wins keeps one side and drops the other:</p>
+<p><img alt="CRDT vs LWW counter loss" src="assets/crdt_counter_loss.png" /></p>
+<p>Simulated over 20,000 concurrent-increment pairs, LWW silently loses <strong>32.7%</strong> of increments — roughly a third of your likes, votes, or inventory decrements, with no error anywhere. The G-counter loses 0%, not by being cleverer about timing, but by refusing to store the total in one place. (Need decrements? The <strong>PN-counter</strong> is two G-counters — one for increments, one for decrements — subtracted at read time.)</p>
+<h2>The four types you'll actually use</h2>
+<p><strong>Counters</strong> (G/PN) — likes, view counts, inventory deltas. Merge: max per slot.</p>
+<p><strong>OR-Set</strong> (observed-remove set) — carts, tags, memberships. Each add carries a unique tag; a remove only kills the tags it has <em>seen</em>. So if A removes "milk" while B concurrently re-adds "milk," the merge keeps milk: B's add has a tag A's remove never saw. That is <strong>add-wins</strong> semantics, and the notebook verifies it converges identically on both replicas. The alternative, remove-wins, exists — but add-wins is what users expect from a cart, and choosing wrong here is a product bug wearing a distributed-systems costume.</p>
+<p><strong>LWW register</strong> — a single value with a timestamp, last write wins. Yes, this is a CRDT too — it converges — it just converges by discarding. Part 9 measured the cost: at ±20 ms clock skew, the newer write loses 28% of the time. Use it for "last seen" timestamps and other data that can afford to lose; never for money.</p>
+<p><strong>Sequence/text CRDTs</strong> (RGA, YATA, Fugue) — collaborative documents. Every character gets a unique ID and a position relative to its neighbours; deletes become tombstones. This is what Yjs, Automerge, and Loro implement, and it is where the bill arrives.</p>
+<h2>The bill, part 1: tombstones</h2>
+<p>A deleted character cannot actually be deleted. Another replica may hold an insert positioned <em>after</em> that character, or may not have seen the delete yet — remove the tombstone and that replica can no longer integrate its updates. So the document remembers every deletion, forever, until garbage collection is provably safe.</p>
+<p><img alt="Tombstone growth" src="assets/crdt_tombstones.png" /></p>
+<p>Model it: a 100,000-character document, 260,000 edits (the classic Automerge benchmark trace size), 40% of them deletes. That is <strong>104,000 tombstones</strong> stored alongside 100,000 visible characters — the hidden document is bigger than the visible one. Heavy-revision documents routinely carry 2–10× their visible size in tombstone metadata; legacy Automerge v1 was recorded using ~880 MB of RAM for 260,000 edits before the Rust rewrite. Modern libraries compress aggressively — columnar encoding, run-length encoding — but they compress the tombstones, they don't eliminate the obligation to keep them.</p>
+<h2>The bill, part 2: metadata per operation</h2>
+<p>Every operation carries identity: who, which sequence number, what it depends on. Approximate per-operation metadata in current libraries, and what a million edits costs:</p>
+<p><img alt="Metadata cost per million edits" src="assets/crdt_metadata_cost.png" /></p>
+<ul>
+<li>Diamond Types ~12 B/op → <strong>12 MB</strong> per million edits</li>
+<li>Loro ~25 B/op → <strong>25 MB</strong></li>
+<li>Yjs ~30 B/op → <strong>30 MB</strong></li>
+<li>Automerge ~50 B/op → <strong>50 MB</strong> (columnar compression cuts cold storage 4–10×)</li>
+</ul>
+<p>Against a million characters of actual text (~1 MB), that is 12–50× overhead before compression. Performance has largely been solved — Automerge 2.0 processes the 260,000-keystroke trace in ~600 ms where v1 took seconds per character; Yjs handles tens of thousands of operations per second — but storage overhead is structural, not an implementation bug. You are paying bytes for the right to merge without asking permission.</p>
+<h2>The bill, part 3: garbage collection needs everyone</h2>
+<p>A tombstone can be dropped only when <em>every</em> replica has acknowledged the delete — otherwise a straggler returning with pre-delete state resurrects the character or fails to converge. The probability that all replicas have checked in collapses with fleet size:</p>
+<p><img alt="GC acknowledgment odds" src="assets/crdt_gc_ack.png" /></p>
+<p>If each peer is offline 5% of the time, GC is safe right now with probability <strong>77%</strong> at 5 peers, <strong>60%</strong> at 10, <strong>36%</strong> at 20, and <strong>7.7%</strong> at 50. At 10% offline and 50 peers it is <strong>0.5%</strong> — effectively never. This is why production CRDT systems cheat the theory: TTLs, server-side compaction snapshots, hybrid designs where a server is the authority and CRDTs only handle the offline window. Pure peer-to-peer CRDTs with unbounded membership cannot garbage-collect; every real deployment bounds the membership or accepts the growth.</p>
+<h2>Why it breaks</h2>
+<ol>
+<li><strong>Interleaving.</strong> Two users type different words at the same position concurrently; naive sequence CRDTs can interleave the characters into gibberish — each word's letters alternating. Modern algorithms (Fugue, used by Loro) guarantee maximal non-interleaving; older ones don't. If your collaborative editor ever produced <code>hweolrllod</code>, this is why.</li>
+<li><strong>The invariant CRDTs can't keep.</strong> Convergence is not correctness. Two replicas can each spend the last $50 of an account balance — a PN-counter merges happily to −$50. Uniqueness, balance floors, capacity limits: any invariant spanning replicas needs coordination, which is the thing CRDTs exist to avoid. CRDTs for the mergeable data, consensus or a home region (Part 9) for the invariant-bearing data.</li>
+<li><strong>Unbounded growth.</strong> The tombstone math above, in production, is a document that loads slower every month and a storage bill that never shrinks. Budget compaction from day one.</li>
+<li><strong>Semantic mismatch.</strong> Add-wins vs remove-wins, LWW vs multi-value register — the type converges either way, but the <em>meaning</em> is a product decision. Picking the library default without deciding is how carts resurrect deleted items.</li>
+</ol>
+<h2>The interview angle</h2>
+<p>"Design Google Docs" or "design an offline-first notes app" is where CRDTs earn their keep in interviews. The strong answer: name the data types per field (text CRDT for the document, OR-Set for collaborators, LWW for title), state the merge laws, then immediately volunteer the costs — tombstones, metadata overhead, GC acknowledgment — and the invariant limit. The answer that fails says "use CRDTs, they handle conflicts" and stops. The answer that passes says what convergence costs and where it stops helping.</p>
+<h2>Takeaways</h2>
+<ol>
+<li><strong>Three laws buy convergence without coordination</strong> — commutative, associative, idempotent merge. Property-tested 2,000 trials in the notebook; order and duplication stop mattering.</li>
+<li><strong>The type is the resolution strategy.</strong> G-counter loses 0% of concurrent increments where LWW loses ~33%; OR-Set add-wins matches cart expectations; LWW registers converge by discarding.</li>
+<li><strong>Tombstones are the storage bill</strong> — 104,000 of them on a 100,000-character document after 260,000 edits at 40% deletes; metadata runs 12–50 MB per million operations across current libraries.</li>
+<li><strong>GC needs unanimous acknowledgment</strong> — at 5% peer-offline rates, safe-GC probability falls from 77% (5 peers) to 7.7% (50 peers). Bound the membership or compact on a server.</li>
+<li><strong>Convergence is not correctness</strong> — invariants like balance floors still need coordination. CRDTs merge data; they don't enforce rules.</li>
+</ol>
+<p>That closes Season 3: queues, streams, event sourcing, search, Bloom filters, lakehouses, tracing, backups, active-active, and CRDTs — data in motion and at rest, and what it costs to keep both honest.</p>
+<p><em>Follow along on dev.to — <a href="https://dev.to/danielsamfdo">@danielsamfdo</a> — for the next season.</em></p>
+<p><em>Honesty note: merge-law property tests, LWW loss (20,000 pairs, seed 42), OR-Set add-wins, tombstone and GC arithmetic are this notebook's toy-model measurements. Per-operation metadata figures (~12–50 B/op) and the Automerge 260,000-keystroke / ~600 ms and legacy ~880 MB figures are cited approximations from published 2026 library comparisons and benchmarks, not re-measured here; your workload's overhead will differ with edit patterns and compression. No Meta content, per standing exclusion.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/crdts_merge.ipynb">crdts_merge.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
