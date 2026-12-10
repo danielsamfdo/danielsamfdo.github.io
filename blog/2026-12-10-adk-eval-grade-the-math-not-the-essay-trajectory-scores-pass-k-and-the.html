@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ADK Eval: Grade the Math, Not the Essay — Trajectory Scores, pass^k, and the 50-Case Trap | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>ADK Eval: Grade the Math, Not the Essay — Trajectory Scores, pass^k, and the 50-Case Trap</h1>
+<div class="meta">2026-12-10 &middot; GDE #22 / ADK eval (trajectory vs response, EXACT/IN_ORDER/ANY_ORDER, ROUGE paraphrase 0.353 vs wrong-amount 0.900, pass^10 35% at 90%, 200-case SE 2.1)</div>
+<article class="post">
+<p>Your agent refunded the customer without checking eligibility first. The final message was polite, correct-sounding, and scored 0.9 against your reference answer. It also broke policy. If your eval only grades the final response, that agent ships. Google's Agent Development Kit (ADK) grades two things separately — the <strong>trajectory</strong> (which tools, which arguments, in which order) and the <strong>final response</strong> — and the gap between those two scores is where agent bugs live. This is GDE post #22, the fifth in the ADK lane: #18 put agents as code, #19 measured orchestration, #20 gave the agent hands, #21 covered memory. Today: how to test the thing before it embarrasses you. Every number below is recomputed in the companion notebook.</p>
+<h2>The ELI5 version</h2>
+<p>Grading an agent by its final answer is grading a maths student by the number in the box. The answer can be right for the wrong reason — or, worse, the working can be dangerous while the answer reads fine. ADK's eval framework is the teacher who reads the working: it records <strong>golden cases</strong> (a user query, the tool calls a correct agent makes, the expected final response) in an eval set file (<code>.evalset.json</code>, or <code>.test.json</code> for single-session unit-style tests), replays your agent against them, and scores both axes. You run it from the CLI locally, then wire the same files into pytest so every prompt change has to pass the exam before it merges.</p>
+<p><img alt="ADK eval pipeline" src="assets/adk_eval_pipeline.png" /></p>
+<h2>The two scores, precisely</h2>
+<p>ADK ships 11 built-in criteria. The four that matter most:</p>
+<table>
+<thead>
+<tr>
+<th>Criterion</th>
+<th>Question it answers</th>
+<th>Needs ground truth</th>
+<th>Uses a judge LLM</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>tool_trajectory_avg_score</code></td>
+<td>Right tools, right args, right order?</td>
+<td>Yes</td>
+<td>No</td>
+</tr>
+<tr>
+<td><code>response_match_score</code></td>
+<td>Final answer close to reference? (ROUGE-1)</td>
+<td>Yes</td>
+<td>No</td>
+</tr>
+<tr>
+<td><code>final_response_match_v2</code></td>
+<td>Semantically matches the reference?</td>
+<td>Yes</td>
+<td>Yes</td>
+</tr>
+<tr>
+<td><code>rubric_based_final_response_quality_v1</code></td>
+<td>Meets your written rubric?</td>
+<td>No</td>
+<td>Yes</td>
+</tr>
+</tbody>
+</table>
+<p>The defaults tell you Google's opinion: trajectory gates at <strong>1.0</strong> (exact), response match at <strong>0.7</strong>. A single wrong tool call is a defect; wording variation is not.</p>
+<p>Trajectory matching has three modes, and choosing one is a policy decision, not a setting:</p>
+<ul>
+<li><strong>EXACT</strong> — identical calls, nothing extra. Use it where an extra call has a side effect: payments, refunds, account changes.</li>
+<li><strong>IN_ORDER</strong> — expected calls appear in order; extras may interleave. Use it where order is mandatory (verify identity <em>before</em> changing the account) but optional lookups are fine.</li>
+<li><strong>ANY_ORDER</strong> — all expected calls happen, any order, extras allowed. Use it for research agents gathering independent sources.</li>
+</ul>
+<p><img alt="Match types" src="assets/adk_eval_match_types.png" /></p>
+<p>In the notebook, an agent that inserts one harmless <code>lookup_policy</code> call into a check → verify → refund flow scores <strong>0.0 under EXACT and 1.0 under IN_ORDER/ANY_ORDER</strong>. Same run, opposite verdicts. And <code>check_order(id=43)</code> when the golden case says <code>id=42</code> fails EXACT too — arguments are part of the trajectory, which is exactly what catches hallucinated parameters.</p>
+<h2>Why ROUGE alone will lie to you</h2>
+<p><code>response_match_score</code> is ROUGE-1: unigram overlap with the reference. I ran two candidates against "Your refund of 42 dollars will arrive in 3 days":</p>
+<ul>
+<li>"Refund of $42 lands within three days" — correct, paraphrased: <strong>0.353</strong>. Fails the 0.7 gate.</li>
+<li>"Your refund of <strong>420</strong> dollars will arrive in 3 days" — fluent, wrong amount, 10× overpay: <strong>0.900</strong>. Passes easily.</li>
+</ul>
+<p>That inversion is the whole argument for the two-axis design. ROUGE punishes paraphrase and rewards confident near-copies, including wrong ones. Use it as a cheap smoke alarm, put the real gate on trajectory, and reach for the LLM-judge criteria (<code>final_response_match_v2</code>, rubric-based quality) when wording genuinely varies — knowing a judge adds cost and its own variance.</p>
+<h2>The reliability number nobody computes: pass^k</h2>
+<p>Agents are stochastic, so one green run proves little. If your agent passes a case with probability <em>p</em> per run, the probability it passes <em>k</em> consecutive runs is <em>p^k</em> — and it decays brutally:</p>
+<p><img alt="pass^k" src="assets/adk_eval_passk.png" /></p>
+<ul>
+<li>90% per run → pass^5 = <strong>0.59</strong>, pass^10 = <strong>0.35</strong></li>
+<li>95% per run → pass^10 = <strong>0.60</strong></li>
+<li>99% per run → pass^10 = <strong>0.90</strong></li>
+</ul>
+<p>The notebook's Monte Carlo (20,000 trials) lands at 0.350 against the analytic 0.349, so this is arithmetic, not pessimism. Practical consequence: run each eval case multiple times and report pass^k, not a single pass. An agent that demos at 90% will fail one user in three within ten interactions.</p>
+<h2>How many cases before a regression is real?</h2>
+<p>The other silent failure is a tiny eval set. At a 90% pass rate, the standard error of your measured rate is √(0.9·0.1/n):</p>
+<p><img alt="Eval set size" src="assets/adk_eval_set_size.png" /></p>
+<ul>
+<li>10 cases: ±9.5 points SE, 95% CI half-width ~18.6 points — noise, not signal</li>
+<li>50 cases: SE 4.2 points — a 5-point drop is still inside the error bars</li>
+<li>200 cases: SE 2.1 points — now a 5-point regression is detectable</li>
+<li>1,000 cases: SE 0.95 points</li>
+</ul>
+<p>So the common "we have 30 golden cases" setup cannot detect the regressions it exists to catch. Cost is not the excuse: at illustrative judge prices ($0.50/1M input, $3/1M output tokens, ~2k in / 500 out per case), a 200-case judged run costs about <strong>$0.50</strong>. The expensive part is writing good cases — include rejection cases (the agent must <em>refuse</em> the ineligible refund), one behavioural concern per case so a red build names what broke, and assertions on arguments and order, not just tool names.</p>
+<h2>The workflow that works</h2>
+<ol>
+<li><strong>Record golden cases in the ADK web UI</strong> while the agent behaves correctly; save them as the eval set. This is a behavioural spec — commit it and defend it like a test suite.</li>
+<li><strong>Run locally via the ADK CLI</strong> for fast iteration; trajectory EXACT on side-effecting flows, IN_ORDER elsewhere.</li>
+<li><strong>Gate in CI with pytest</strong>: same eval files, thresholds in config, multiple runs per case, report pass^k.</li>
+<li><strong>Grow the set from production failures.</strong> Every incident becomes a golden case; that is how the set reaches 200+ cases that actually matter.</li>
+</ol>
+<h2>Takeaways</h2>
+<ul>
+<li>Grade trajectory and response separately; trajectory is the gate that catches policy violations hiding behind fluent answers.</li>
+<li>Match type is policy: EXACT for side effects, IN_ORDER for mandatory sequences, ANY_ORDER for research agents.</li>
+<li>ROUGE-1 scored a correct paraphrase 0.353 and a 10× overpay 0.900. Never let it be your only gate.</li>
+<li>A 90% agent passes 10 straight runs 35% of the time. Report pass^k.</li>
+<li>Below ~200 cases you cannot see a 5-point regression. Judged runs cost ~$0.50; write the cases.</li>
+</ul>
+<p><em>GDE lane post #22. Companion notebook: <code>adk_eval_measured.ipynb</code> — trajectory scoring, ROUGE-1, pass^k simulation, and eval-set sizing, all runnable with no API key.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/adk_eval_measured.ipynb">adk_eval_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 4, Part 1: LSM Trees: Why Databases Stopped Updating in Place | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 4, Part 1: LSM Trees: Why Databases Stopped Updating in Place</h1>
+<div class="meta">2026-12-10 &middot; System design (Season 4, Part 1 — LSM trees, write amp 5.2x vs 110.6x measured, leveled vs size-tiered, SSD wear)</div>
+<article class="post">
+<p>Season 3 ended yesterday with CRDTs — data structures that merge themselves. Season 4 goes under the floorboards: <strong>storage engines</strong>, the layer that decides what a write actually costs. Part 1 is the idea behind RocksDB, LevelDB, Cassandra, and half the databases you have used without knowing it: the <strong>log-structured merge tree (LSM tree)</strong>. Its one-sentence pitch: never update anything in place — append now, merge later. The measured payoff, from a benchmark of 2 million random inserts: RocksDB wrote <strong>5.2 bytes to disk per byte of user data</strong>; SQLite's B-tree, committing 1,000 rows at a time, wrote <strong>110.6</strong>. That 21× gap is the whole post.</p>
+<h2>The ELI5 version</h2>
+<p>A B-tree database is a librarian who keeps every book in exactly one slot. Change a page and she walks to the shelf, pulls the book, edits it, puts it back — a random trip for every small edit. An LSM tree is a librarian who refuses to walk: every edit goes on a sticky note in a pile on her desk (the <strong>memtable</strong>, in RAM), with a copy in a logbook in case the desk burns down (the <strong>write-ahead log</strong>). When the pile gets tall, she staples it into a sorted bundle and shelves the bundle whole (<strong>flush</strong> to an immutable <strong>SSTable</strong>). Periodically, an assistant merges bundles into bigger bundles, throwing away sticky notes that newer notes supersede (<strong>compaction</strong>). Writes are always sequential and fast. The bill arrives later, in the background, as merging work — and reads have to check the desk pile plus a few bundles, newest first.</p>
+<p><img alt="LSM pipeline" src="assets/lsm_pipeline.png" /></p>
+<h2>Why in-place updates are so expensive</h2>
+<p>Disk and SSDs move data in pages, not records. Update a 100-byte record inside a 16 KB page and the engine rewrites the whole page: <strong>163× write amplification</strong> in the worst case, before the journal or WAL copy. Random updates rarely share a page, so batching barely helps — in the benchmark above, SQLite in WAL mode only dropped from 110.6× to 24.2× when commits grew from 1,000 to 100,000 rows, because bigger batches finally put multiple updates on the same page. The LSM sidesteps the page problem entirely: writes are buffered, sorted in memory, and flushed as one sequential stream. It does not eliminate write amplification — compaction rewrites data as it merges down the levels — it <em>moves</em> it out of the write path, makes it sequential, and shrinks it.</p>
+<p><img alt="Write amplification measured" src="assets/lsm_write_amp.png" /></p>
+<h2>Levels: where the data actually lives</h2>
+<p>SSTables are organised in levels, each roughly <strong>10× bigger</strong> than the one above (the size ratio T). With a 64 MB memtable, L1 holds ~256 MB, L2 ~2.6 GB, L3 ~25.6 GB — the overwhelming majority of your data sits in the bottom level, fully merged, with dead versions discarded.</p>
+<p><img alt="LSM levels" src="assets/lsm_levels.png" /></p>
+<p>Two compaction strategies trade the three amplifications (the <strong>RUM conjecture</strong>: you can optimise Read, Update, or Memory/space, never all three):</p>
+<ul>
+<li><strong>Leveled compaction</strong> (RocksDB's default style): each level is one sorted run; pushing a file down rewrites the overlapping slice of the next level. Write amplification often <strong>&gt;10×</strong>, but space amplification stays near <strong>1.03×</strong> and point reads check ~1 file per level. Best for balanced OLTP.</li>
+<li><strong>Size-tiered compaction</strong> (Cassandra's classic): merge runs of similar size. Write amplification drops to ~<strong>4×</strong> (my toy simulation in the notebook: 3.92×), but dead versions linger — under repeated updates of the same keys, space amplification can reach <strong>4.85×</strong> vs leveled's 1.61×, and reads check more files.</li>
+</ul>
+<p>Reads stay fast despite the pile of files because of two tricks from earlier seasons: a <strong>Bloom filter</strong> per SSTable (Season 3, Part 5 — at 10 bits/key the false-positive rate is 0.82%, so most files are skipped without touching disk) and sparse indexes that pinpoint the block. A point read typically costs about one disk seek.</p>
+<h2>Why it breaks: compaction debt</h2>
+<p>The failure mode has a name: <strong>write stalls</strong>. If writes arrive faster than compaction can merge, L0 files pile up. RocksDB slows writes at 20 L0 files and stops them entirely at 36 — your "fast writes" engine refuses writes to protect reads. This is backpressure (Season 2, Part 5) wearing a storage costume: the background merge rate is the real sustained write throughput, and burst capacity is just the size of the pile you can tolerate. The second cost is SSD wear. Write amplification multiplies physical writes, and flash has a finite budget (TBW — terabytes written):</p>
+<p><img alt="SSD wear" src="assets/lsm_ssd_wear.png" /></p>
+<p>At 300 GB/day of user writes on a 1,600 TBW drive: 5.2× amplification lasts <strong>1,026 days</strong>; 10× lasts 533; a B-tree at 110× would burn the drive in <strong>48 days</strong>. Write amplification is not an abstract ratio — it is a hardware replacement schedule.</p>
+<h2>Interview angle, real-world angle</h2>
+<p>In an interview, "LSM vs B-tree" is a RUM-conjecture question: LSM wins update-heavy, append-mostly workloads (time series, logs, event stores, Cassandra/RocksDB-style KV); B-trees win read-heavy workloads with range scans over a stable dataset and strong transactional guarantees (Postgres, MySQL/InnoDB). The numbers that make the answer credible: 5.2× vs 110.6× measured write amplification, ~10× level ratio, 10 bits/key Bloom filters at 0.82% false positives, and the L0 stall thresholds (20 slow / 36 stop) as the failure mode. In production, the tuning knobs that matter are memtable size, compaction strategy, and Bloom bits per key — in that order.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>LSM trees never update in place: WAL + memtable → immutable SSTables → background compaction. Writes become sequential; the cost moves to merging.</li>
+<li>Measured: 5.2× write amplification (RocksDB leveled) vs 110.6× (SQLite B-tree, 1k-row commits) on 2M random inserts — a 21× gap.</li>
+<li>Leveled compaction: &gt;10× write amp, ~1.03× space amp, fast reads. Size-tiered: ~4× write amp, up to 4.85× space amp under hot-key updates.</li>
+<li>Bloom filters (10 bits/key, 0.82% FP) keep point reads near one seek.</li>
+<li>The break: compaction debt → L0 pile-up → write stalls at 20/36 files. Sustained write throughput = compaction throughput.</li>
+<li>Write amplification is an SSD-wear budget: at 300 GB/day, 5.2× lasts 1,026 days on a 1,600 TBW drive; 110× lasts 48.</li>
+</ul>
+<p><em>Season 4, Part 1. Companion notebook: <code>lsm_trees_measured.ipynb</code> — a toy LSM with tiered merging (3.92× write amp), B-tree page math, and SSD-wear arithmetic. Follow me on dev.to for Part 2 of Season 4 — storage engines, plainly, one concept at a time.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/lsm_trees_measured.ipynb">lsm_trees_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
