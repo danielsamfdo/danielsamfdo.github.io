@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 4, Part 2: The Write-Ahead Log: Why Databases Confess Before They Act | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 4, Part 2: The Write-Ahead Log: Why Databases Confess Before They Act</h1>
+<div class="meta">2026-12-11 &middot; System design (Season 4, Part 2 — write-ahead log, fsync ceiling 1k/s, group commit 100k/s, checkpoint replay)</div>
+<article class="post">
+<p>Season 4 opened yesterday with LSM trees — append now, merge later. Part 2 is the idea underneath LSMs, B-trees, Postgres, and basically every database that has ever survived a power cut: the <strong>write-ahead log (WAL)</strong>. The rule fits in one sentence: <em>before you change anything, write down what you are about to do, in a log, and make that log durable.</em> The measured stakes: a single <code>fsync</code> — the call that forces data onto physical disk — takes around a millisecond on good storage, which caps a naive database at <strong>1,000 commits per second</strong>. Everything clever in this post exists to beat that number without lying about durability.</p>
+<h2>The ELI5 version</h2>
+<p>A database that updates its files in place is a pilot who moves the plane first and files the flight plan later. Crash mid-move and nobody knows what state anything is in: half the pages updated, half not, no record of intent. The WAL flips the order. Every change is first <em>confessed</em> to an append-only log — "transaction 4815: set account 9's balance to 700" — and the confession is forced to disk. Only then does the database apply the change to its real pages, lazily, whenever convenient. Crash at any moment and recovery is mechanical: read the log, redo everything that was confessed but not yet applied. If it is in the log, it happened. If it is not, it did not. That one invariant is the D in ACID.</p>
+<p><img alt="WAL pipeline" src="assets/wal_pipeline.png" /></p>
+<h2>Why the log is fast and the page is not</h2>
+<p>Updating a record in place means rewriting its whole page: a 200-byte change inside a 16 KB page is <strong>82× write amplification</strong> before you count the journal copy (yesterday's LSM post measured where that road ends: 110.6×). A log append is sequential, small, and shared — thousands of transactions append to the same tail, so one disk flush can make many commits durable at once. That sharing is the whole game, because durability itself is expensive:</p>
+<p><img alt="fsync ceiling" src="assets/wal_fsync_ceiling.png" /></p>
+<ul>
+<li><code>fsync</code> at 0.1 ms (fast NVMe, battery-backed cache): 10,000 commits/s ceiling</li>
+<li><code>fsync</code> at 1 ms: <strong>1,000 commits/s</strong></li>
+<li><code>fsync</code> at 5 ms (loaded or network storage): 200 commits/s</li>
+</ul>
+<p>If every commit waits for its own fsync, your database's write throughput is set by physics, not by your hardware budget. Two escapes exist. The honest one is <strong>group commit</strong>: hold commits for a millisecond, batch everyone who arrived, one fsync makes them all durable.</p>
+<p><img alt="Group commit" src="assets/wal_group_commit.png" /></p>
+<p>Batch 10 at 1 ms fsync: 10,000 txn/s. Batch 100: <strong>100,000 txn/s</strong> — at the cost of each transaction waiting for the batch to fill (at 10,000 txn/s arrival, a batch of 100 adds ~10 ms of latency). Throughput bought with latency, durability intact. The dishonest escape is skipping fsync and hoping — which is how "committed" transactions vanish in a power cut, and why every database has a setting (<code>synchronous_commit</code>, <code>innodb_flush_log_at_trx_commit</code>) whose documentation reads like a warning label.</p>
+<h2>Checkpoints: paying the bill in instalments</h2>
+<p>The log cannot grow forever, and recovery cannot replay forever. Periodically the database <strong>checkpoints</strong>: flush all dirty pages to their real locations, then recycle log segments older than the checkpoint. Recovery then only replays the tail since the last checkpoint. The trade-off is arithmetic:</p>
+<p><img alt="Replay time" src="assets/wal_replay.png" /></p>
+<p>At 200 MB/s replay, 0.1 GB of WAL is 0.5 s of recovery, 1 GB is 5 s, 10 GB is <strong>50 s</strong> — your restart time, bought by checkpointing rarely. Checkpoint too often and you spend your I/O budget flushing pages that will be dirtied again in a second (10 GB of dirty pages at 500 MB/s is 20 s of writes). Production systems spread checkpoint writes out smoothly and size the WAL to a recovery-time budget: <em>how long can we be down</em> becomes <em>how much log may accumulate</em>.</p>
+<h2>Why it breaks</h2>
+<p>Three failure modes, all seen in production. <strong>Torn writes:</strong> a page write interrupted by power loss leaves half old, half new bytes; checksums on WAL records and full-page images after checkpoints exist precisely to detect and repair this. <strong>The fsync lie:</strong> storage that reports "durable" while data sits in a volatile cache silently voids the whole contract — the database did everything right and still loses committed data. <strong>Log shipping lag:</strong> the same WAL, streamed to a replica, is how Postgres/MySQL replication works; if the primary dies with 2 seconds of unshipped log, those 2 seconds of committed transactions are the failover data-loss window (Season 3, Part 8's RPO, wearing a storage costume). And the notebook's toy proves the core property: crash after applying only 700 of 1,000 logged changes, replay the log, and every key lands on its latest committed value — replay is idempotent, so redoing work is always safe.</p>
+<h2>Interview angle, real-world angle</h2>
+<p>"How does a database guarantee durability?" is a WAL question. The credible answer: append-before-apply, fsync before acknowledging commit, group commit to amortise fsync (1 ms → 1,000/s alone, 100,000/s batched by 100), checkpoints to bound replay (10 GB ≈ 50 s at 200 MB/s), checksums for torn writes. In production the knobs that matter are WAL size vs recovery budget, checkpoint spread, and never — ever — disabling fsync on data you cannot re-derive.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>WAL rule: confess to an append-only log and fsync it <em>before</em> applying changes or acknowledging commit. In the log = happened.</li>
+<li>Sequential 200 B appends beat random 16 KB page rewrites (82× write amplification avoided).</li>
+<li>One fsync per commit caps you at 1,000 commits/s at 1 ms; group commit batching 100 reaches 100,000/s for ~10 ms added latency.</li>
+<li>Checkpoints bound recovery: replay runs ~200 MB/s, so 10 GB of WAL is a 50-second restart.</li>
+<li>Breaks: torn writes (checksums), storage that lies about fsync, and replication lag turning unshipped WAL into lost commits.</li>
+<li>The same log powers crash recovery, replication, and change data capture — one mechanism, three jobs.</li>
+</ul>
+<p><em>Season 4, Part 2. Companion notebook: <code>wal_group_commit.ipynb</code> — fsync ceilings, group-commit arithmetic, replay timing, and a crash-and-replay toy that recovers exactly the committed prefix. Follow me on dev.to for Part 3 of Season 4 — storage engines, plainly, one concept at a time.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/wal_group_commit.ipynb">wal_group_commit.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

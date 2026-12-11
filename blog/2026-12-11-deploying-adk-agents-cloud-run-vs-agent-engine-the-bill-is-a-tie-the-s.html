@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deploying ADK Agents: Cloud Run vs Agent Engine — the Bill Is a Tie, the Sessions Decide | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>Deploying ADK Agents: Cloud Run vs Agent Engine — the Bill Is a Tie, the Sessions Decide</h1>
+<div class="meta">2026-12-11 &middot; GDE #23 / deploying ADK agents (Cloud Run vs Agent Engine — $0.212 vs $0.209/1k 8s calls, free tier 22.5k calls, tokens 17x compute, concurrency 800 in flight)</div>
+<article class="post">
+<p>Your ADK agent works locally. Now it needs an endpoint, and Google gives you two first-class doors: <code>adk deploy cloud_run</code> and <code>adk deploy agent_engine</code> (Vertex AI Agent Engine, recently renamed Agent Runtime). Most comparisons argue about price. I ran the arithmetic from both list-price pages: for an 8-second agent call on 1 vCPU / 1 GiB, Cloud Run costs <strong>$0.212 per 1,000 calls</strong> and Agent Engine <strong>$0.209</strong> — a 1.7% gap. At a million calls a month that is $207 vs $204. The decision is not the bill. It is where your sessions live, and what breaks when the process restarts. This is GDE post #23, closing the ADK lane: #18 agents as code, #19 orchestration, #20 tools, #21 memory, #22 eval. Today: shipping it. Every number is recomputed in the companion notebook.</p>
+<h2>The ELI5 version</h2>
+<p>Cloud Run is renting an empty apartment: your container, your furniture, your problem if the plumbing leaks — but any furniture fits. Agent Engine is a serviced apartment: Google builds the container, stores your sessions, gives you Memory Bank and long-running operations out of the box — but you live by house rules. An agent call is mostly <em>waiting</em> — seconds of wall-clock while a model thinks, milliseconds of actual CPU — so both landlords are really charging you rent on a chair your agent sits in while someone else does the work. That is why the bills converge.</p>
+<p><img alt="Cost per 1k calls" src="assets/adk_deploy_cost_per_1k.png" /></p>
+<h2>The price arithmetic, precisely</h2>
+<p>Cloud Run request-based billing (Tier 1) charges $0.000024 per vCPU-second and $0.0000025 per GiB-second while a request is in flight, plus $0.40 per million requests. Per hour that is <strong>$0.0864 per vCPU and $0.009 per GiB</strong>. Agent Engine charges <strong>$0.085 per vCPU-hour and $0.009 per GiB-hour</strong>. Memory is identical to the third decimal; CPU differs by 1.6%. The free tiers even match in effect: Cloud Run's 180,000 vCPU-seconds and Agent Engine's 50 vCPU-hours both cover <strong>22,500 eight-second calls a month</strong> before you pay anything.</p>
+<p><img alt="Monthly bills" src="assets/adk_deploy_monthly.png" /></p>
+<p>And compute is not even the line item that matters. At illustrative token prices ($0.50/1M input, $3/1M output) and a modest 4k-in / 500-out call, model tokens cost <strong>$3.50 per 1,000 calls — 17× the compute</strong>. Optimising the deployment target to save 1.7% of 6% of your bill is a rounding error with a migration attached. Spend the effort on prompt caching and model routing instead (GDE #13).</p>
+<h2>What actually differs</h2>
+<p><img alt="Decision matrix" src="assets/adk_deploy_matrix.png" /></p>
+<ul>
+<li><strong>Sessions.</strong> Agent Engine stores them for you via <code>VertexAiSessionService</code>, with Memory Bank alongside. On Cloud Run, sessions are in-memory — gone on restart, the exact failure from GDE #21 — unless you wire <code>DatabaseSessionService</code> to your own SQL database and operate it.</li>
+<li><strong>Tool confirmation.</strong> The human-approval feature has a documented catch on both doors: it is not supported with stored sessions on Agent Engine, and on Cloud Run it works in memory but not with <code>DatabaseSessionService</code>. If your agent needs durable approvals, test this first; it can veto either choice.</li>
+<li><strong>Long-running work.</strong> Agent Engine supports operations up to seven days. On Cloud Run, a multi-hour agent job is your own design: jobs, queues, checkpointing.</li>
+<li><strong>Estate fit.</strong> If everything else you run is already on Cloud Run — same IAM, same VPC, same observability — the agent being "just another service" is worth more than managed sessions. If this is your first Google Cloud workload, Agent Engine deletes the most undifferentiated work.</li>
+</ul>
+<h2>The concurrency trap both share</h2>
+<p>Agent calls are long and mostly idle, so Little's law runs your fleet: 100 requests/second × 8 seconds = <strong>800 calls in flight</strong>. At concurrency 1 per instance that is 800 instances; at concurrency 80 it is 10.</p>
+<p><img alt="Concurrency" src="assets/adk_deploy_concurrency.png" /></p>
+<p>Because the CPU is waiting on the model, high per-instance concurrency is nearly free performance — but each in-flight call holds its session state and buffers in memory, so size memory for concurrency, not for one call. The other knob is cold starts: an idle minimum instance (1 vCPU / 1 GiB, request-based billing) costs about <strong>$13.14/month</strong> to keep warm. For a user-facing agent that is cheap insurance; for a batch agent, scale to zero and let the free tier carry you.</p>
+<h2>The decision rule</h2>
+<ol>
+<li><strong>Prototype / first production agent, Gemini-centric:</strong> Agent Engine. Managed sessions and Memory Bank delete the two things that break first (GDE #21).</li>
+<li><strong>Existing Cloud Run estate, custom networking, your own session DB:</strong> Cloud Run, with <code>DatabaseSessionService</code> wired from day one — never ship in-memory sessions.</li>
+<li><strong>Durable human approvals required:</strong> prototype tool confirmation on both before committing; the limitation list, not the price list, decides.</li>
+<li><strong>Either way:</strong> set concurrency deliberately, keep one warm instance for user-facing traffic, and put a budget cap on — a looping agent spends money at token speed, and tokens are 17× the compute.</li>
+</ol>
+<h2>Takeaways</h2>
+<ul>
+<li>Cloud Run $0.212 vs Agent Engine $0.209 per 1,000 eight-second calls; $207 vs $204 at a million calls/month. The bill is a tie.</li>
+<li>Free tiers match too: ~22,500 calls/month before either charges you.</li>
+<li>Model tokens (~$3.50/1k illustrative) dwarf compute (~$0.21/1k). Optimise tokens, not the landlord.</li>
+<li>Sessions decide: managed on Agent Engine, your SQL database on Cloud Run, lost on restart if you do neither.</li>
+<li>Tool confirmation with stored sessions is the documented gotcha on both paths — test it before you commit.</li>
+<li>100 req/s × 8s = 800 in flight: concurrency 80 needs 10 instances, concurrency 1 needs 800.</li>
+</ul>
+<p><em>GDE lane post #23. Companion notebook: <code>adk_deploy_cost.ipynb</code> — both price models, free-tier math, token-vs-compute ratio, and concurrency sizing, runnable with no API key. Prices are list rates checked December 2026 and vary by region; the notebook is re-runnable with your own call profile.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/adk_deploy_cost.ipynb">adk_deploy_cost.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
