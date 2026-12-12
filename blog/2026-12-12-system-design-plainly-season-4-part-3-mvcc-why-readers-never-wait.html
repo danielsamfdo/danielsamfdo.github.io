@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 4, Part 3: MVCC: Why Readers Never Wait | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 4, Part 3: MVCC: Why Readers Never Wait</h1>
+<div class="meta">2026-12-12 &middot; System design (Season 4, Part 3 — MVCC snapshots, version chains, vacuum horizon, write skew)</div>
+<article class="post">
+<p>Season 4 is storage engines, plainly: Part 1 was LSM trees (append now, merge later), Part 2 the write-ahead log (confess before you act). Part 3 is the idea that lets a database serve a 60-second analytics report and a thousand writes a second on the same table without either one waiting: <strong>multi-version concurrency control (MVCC)</strong>. The hook is a failure rate, not a feature: one forgotten <code>idle in transaction</code> session, on a table taking 10,000 updates a second, pins <strong>7.2 GB of undeletable row versions in one hour</strong> — on a table whose live data might be 0.2 GB.</p>
+<h2>The ELI5 version</h2>
+<p>The naive database is a library with one copy of each book: if someone is reading page 40, nobody may edit page 40 until they finish. MVCC is a library that photocopies: an editor never scribbles on the copy you are reading — they publish a new edition, and you keep reading yours. Every row exists as a chain of versions, each stamped with the transaction that created it (<code>xmin</code>) and the one that superseded it (<code>xmax</code>). Your transaction takes a <strong>snapshot</strong> — not a copy of the data, just a boundary: "show me the newest version of each row that was committed before I started." Readers never block writers. Writers never block readers. The price is garbage: old editions pile up until someone collects them.</p>
+<p><img alt="Version chain" src="assets/mvcc_version_chain.png" /></p>
+<p>Four snapshots, four different balances for the same account — all correct, each consistent with the moment it started. The notebook's visibility rule is two comparisons: a version is visible if <code>xmin</code> committed before your snapshot and <code>xmax</code> is unset or committed after it.</p>
+<h2>Why it breaks the lock queue</h2>
+<p><img alt="No blocking" src="assets/mvcc_no_blocking.png" /></p>
+<p>Under locking, a writer waits for the 60-second report; the report waits for every writer ahead of it. Under MVCC both waits are <strong>0 ms</strong> — the report reads old versions, writers append new ones. This is why Postgres, MySQL/InnoDB, and Oracle all converged on MVCC: read-heavy production traffic cannot afford lock queues. Two implementation flavours: Postgres appends new versions in the heap and leaves the old ones for vacuum; InnoDB updates in place and reconstructs old versions from an undo log. Same promise, different garbage location.</p>
+<h2>Why it breaks: the vacuum horizon</h2>
+<p>Old versions cannot be deleted while any live snapshot might still read them. Cleanup (Postgres <code>VACUUM</code>) can only reclaim versions older than the <strong>oldest open snapshot</strong> — the vacuum horizon. One long transaction fences cleanup for the whole table:</p>
+<p><img alt="Pinned bloat" src="assets/mvcc_pinned_bloat.png" /></p>
+<p>At 200-byte rows, one hour of pinned versions is 0.07 GB at 100 updates/s, 0.72 GB at 1,000/s, and <strong>7.2 GB at 10,000/s</strong>. A 1M-row table is 0.2 GB live — the pinned garbage can be <strong>36x the table</strong>. And it grows linearly with snapshot age:</p>
+<p><img alt="Vacuum horizon" src="assets/mvcc_vacuum_horizon.png" /></p>
+<p>At 1,000 updates/s, a 15-minute-old snapshot pins 0.18 GB; 8 hours pins 5.8 GB; a forgotten weekend session pins 17 GB. Symptoms arrive in order: table bloat, index scans wading through dead versions, autovacuum running constantly and reclaiming nothing, then disk pressure. The fix is operational, not architectural: alert on oldest-transaction age, set <code>idle_in_transaction_session_timeout</code>, and run analytics on a replica.</p>
+<h2>The anomaly MVCC accepts: write skew</h2>
+<p>Snapshot isolation is not serializability. Two doctors on call, rule "at least one stays": both read count = 2 in their snapshots, both write "I'm leaving, the other stays," both commit — zero doctors on call, no lock ever conflicted because they wrote different rows. MVCC alone does not prevent this; serializable isolation (Postgres SSI) detects the read-write cycle and aborts one. Know which guarantee you bought: MVCC gives you consistent snapshots and no reader-writer blocking, not freedom from every anomaly.</p>
+<h2>Interview angle, real-world angle</h2>
+<p>"How do readers and writers avoid blocking each other?" Answer: version chains plus snapshot visibility (<code>xmin</code>/<code>xmax</code>), garbage collection bounded by the oldest snapshot, and the quantified failure mode — bloat grows at update-rate × snapshot-age (10,000/s × 1 h × 200 B = 7.2 GB). In production the metrics that matter are dead-tuple ratio (above ~10–15% on a hot table, autovacuum is losing), oldest transaction age, and replication-slot lag, which pins the horizon exactly like a long transaction does.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>MVCC: updates create new row versions; each snapshot sees the newest version committed before it started. Readers and writers never block each other (0 ms waits vs a 60 s lock queue).</li>
+<li>A snapshot is a visibility boundary (<code>xmin</code>/<code>xmax</code> comparisons), not a data copy.</li>
+<li>Garbage collection is fenced by the oldest open snapshot: pinned dead versions = update rate × snapshot age × row size — 7.2 GB in an hour at 10,000 updates/s.</li>
+<li>One idle-in-transaction session can pin 36x a table's live size; alert on transaction age, timeout idle sessions, analytics on replicas.</li>
+<li>Snapshot isolation accepts write skew; serializable isolation is the upgrade that aborts it.</li>
+</ul>
+<p><em>Season 4, Part 3. Companion notebook: <code>mvcc_snapshots.ipynb</code> — the visibility rule, bloat arithmetic, vacuum-horizon fencing, and the write-skew anomaly, all runnable. Follow me on dev.to for Part 4 of Season 4 — storage engines, plainly, one concept at a time.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/mvcc_snapshots.ipynb">mvcc_snapshots.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

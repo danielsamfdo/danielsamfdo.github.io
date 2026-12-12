@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>200 Models, One Bill: Picking from Vertex AI Model Garden Without Drowning | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>200 Models, One Bill: Picking from Vertex AI Model Garden Without Drowning</h1>
+<div class="meta">2026-12-12 &middot; GDE #24 / Vertex AI Model Garden (200+ models, 14.7x price spread $150->$2,200/mo, cost per successful task, eval sample size, idle-endpoint trap)</div>
+<article class="post">
+<p>Google's Model Garden now lists <strong>200+ foundation models</strong> — Gemini and Gemma from Google, Claude from Anthropic, Mistral, Qwen, DeepSeek and more — behind one API surface, one IAM setup, one invoice. That breadth is the pitch and the problem. Nobody needs 200 models; everybody needs a defensible way to pick one. The measured version of that decision has three numbers: the price spread on identical traffic, cost per <em>successful</em> task on your own eval, and the sample size below which your eval is lying to you.</p>
+<h2>The ELI5 version</h2>
+<p>Model Garden is a supermarket with 200 kinds of coffee. The shelf labels (benchmarks) were printed by the roasters. Your job is not to find the "best" coffee — it is to find the cheapest one your customers cannot tell apart from the expensive one, measured on <em>your</em> cups. And watch the billing model: some items are pay-per-cup (managed APIs, per-token), some are rent-the-espresso-machine (self-deployed endpoints, per GPU-hour, billed while idle). Mixing those two up is the most expensive mistake in the catalog.</p>
+<h2>The price spread is 14.7x on identical traffic</h2>
+<p>Take a stated workload — 300M input tokens and 50M output tokens a month — and run it through five Garden price points at December 2026 list prices:</p>
+<p><img alt="Price spread" src="assets/garden_price_spread.png" /></p>
+<ul>
+<li>Gemini 3.1 Flash-Lite ($0.25/$1.50 per 1M): <strong>$150/month</strong></li>
+<li>Gemini 3.8 Flash ($0.75/$3.75): <strong>$412/month</strong></li>
+<li>Gemini 4 Hydrogen ($1.50/$7.50): <strong>$825/month</strong></li>
+<li>Claude Sonnet 5 ($2/$10, priced at Anthropic's own rate on the global endpoint): <strong>$1,100/month</strong></li>
+<li>Gemini 4 Argon ($4/$20): <strong>$2,200/month</strong></li>
+</ul>
+<p>Same tokens, same prompts: a <strong>14.7x</strong> spread. That gap is the entire selection problem. A flagship has to be <em>fourteen times</em> more valuable per token, not 14% better on a leaderboard, to win on economics alone.</p>
+<h2>Rank by cost per successful task, not cost per token</h2>
+<p>Tokens are not the product; completed tasks are. Divide monthly cost by your measured pass rate on your own eval set:</p>
+<p><img alt="Cost per success" src="assets/garden_cost_per_success.png" /></p>
+<p>With illustrative pass rates (62% Flash-Lite up to 91% Argon — replace with your numbers, the notebook makes this one line), cost per unit pass rate runs $242 → $2,418. The cheap tier still wins by 10x. The break-even is brutal: Flash-Lite only loses to Argon if its pass rate falls below <strong>6.8% of Argon's</strong>. In practice the real contest is in the middle — Flash vs Hydrogen vs Sonnet — where a 6-point pass-rate edge can justify a 2x price. That is a measurement question, which brings up the trap.</p>
+<h2>Your 50-case eval cannot rank anything</h2>
+<p><img alt="Eval sample size" src="assets/garden_eval_sample.png" /></p>
+<p>At an 80% pass rate, the 95% confidence interval half-width is <strong>±11.1 points at 50 cases</strong>, ±5.5 at 200, ±3.5 at 500, ±1.8 at 2,000. A 50-case eval that says "Model A: 84%, Model B: 78%" has told you almost nothing — the gap is inside the noise. Selection rule: <strong>500+ cases</strong> before you rank models a few points apart, and report the interval next to every score. Most "we evaluated five models" decks fail exactly here.</p>
+<h2>The idle-endpoint trap</h2>
+<p><img alt="Idle endpoint" src="assets/garden_idle_endpoint.png" /></p>
+<p>Managed APIs bill per token and cost $0 idle. A self-deployed open model on a dedicated endpoint bills per node-hour — an A100-class node plus platform fee around $3.37/hour is <strong>$2,426/month before serving a single token</strong>, and dedicated endpoints do not scale to zero. Against a managed open model at ~$1.36/M tokens, the dedicated node needs roughly <strong>59M tokens a day, every day</strong>, just to break even. Self-deploy for data residency, fine-tuned weights, or sustained high volume — never because the per-token math looked good at peak load.</p>
+<h2>Why it breaks</h2>
+<p>Three failure modes. <strong>Leaderboard shopping:</strong> public benchmarks measure the roaster's cups, not yours; a model 3 points up on MMLU can be 10 points down on your JSON-extraction task. <strong>Regional pricing surprises:</strong> region-pinned endpoints can carry a premium over global ones (Claude regional endpoints run ~10% over global from the 4.5 generation), so the residency requirement belongs in the cost model, not after it. <strong>Catalog churn:</strong> prices move — Gemini 3.8 Flash's introductory rate rises January 1, 2027 — so pin the model version and re-run the selection math quarterly, not once.</p>
+<h2>The selection framework</h2>
+<ol>
+<li>Shortlist by constraints first: modality, context window, region/residency, fine-tuning support. 200 models become ~5.</li>
+<li>Build a 500+ case eval from real traffic; measure pass rate with intervals.</li>
+<li>Rank by cost per successful task at your token mix, including regional premiums.</li>
+<li>Default to managed APIs; self-deploy only past the ~59M tokens/day break-even or for hard residency/weights requirements.</li>
+<li>Re-run quarterly — the catalog reprices faster than your architecture does.</li>
+</ol>
+<h2>Takeaways</h2>
+<ul>
+<li>Model Garden: 200+ models, one bill — but three billing models (per-token managed, partner rate cards, per-node-hour self-deploy).</li>
+<li>Identical traffic spans $150 to $2,200/month across five price points: a 14.7x spread.</li>
+<li>Rank by cost per successful task on your eval; the cheap tier wins until its pass rate collapses.</li>
+<li>Under 500 eval cases, a few-points gap is noise (±11.1pp at 50 cases, ±3.5pp at 500).</li>
+<li>A dedicated endpoint is $2,426/month idle; break-even vs managed is ~59M tokens/day.</li>
+</ul>
+<p><em>GDE lane #24. Companion notebook: <code>vertex_model_garden_selection.ipynb</code> — price-spread, cost-per-success, eval sample-size, and idle-endpoint arithmetic, all re-runnable with your workload and pass rates. Prices are December 2026 list rates and move; check the Garden card before committing.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/vertex_model_garden_selection.ipynb">vertex_model_garden_selection.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
