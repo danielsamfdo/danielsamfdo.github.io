@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 4, Part 4: The Buffer Pool: Why Your Database Cache Hit Ratio Lies | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 4, Part 4: The Buffer Pool: Why Your Database Cache Hit Ratio Lies</h1>
+<div class="meta">2026-12-13 &middot; System design (Season 4, Part 4 — buffer pool, clock sweep, ring buffer, hit-ratio lies)</div>
+<article class="post">
+<p>Season 4 is storage engines, plainly: Part 1 LSM trees, Part 2 the write-ahead log, Part 3 MVCC. Part 4 is the layer every query touches first: the <strong>buffer pool</strong>, the database's own RAM cache of disk pages. The hook is a failure rate: one 10,000-page sequential scan, against a plain LRU cache holding a 1,000-page hot set, leaves <strong>0 hot pages standing</strong>. Every production database ships a defense against exactly this — and a headline metric, the cache hit ratio, that can read 99% while the system underneath churns.</p>
+<h2>The ELI5 version</h2>
+<p>A database reads and writes in pages — 8 KB in Postgres, 16 KB in InnoDB. Pages live on disk; queries need them in RAM. The buffer pool is the shelf between: every page a query touches is copied onto the shelf, and the next query that wants it gets a <strong>hit</strong> (RAM, ~0.002 ms in our stated model) instead of a <strong>miss</strong> (NVMe, ~0.2 ms — 100x slower). When the shelf is full, something must leave. Which page leaves is the entire design problem, because the wrong eviction turns a 0.002 ms read into a 0.2 ms one, thousands of times a second.</p>
+<p><img alt="Latency" src="assets/buffer_latency.png" /></p>
+<p>Effective page latency at hit ratios of 50/90/95/99/99.9% is 0.101 / 0.0218 / 0.0119 / 0.0040 / 0.0022 ms. Going from 90% to 99% hit ratio is a <strong>5.5x</strong> latency cut; 99% to 99.9% is another 1.8x. The last points of hit ratio are where the money is — which is why eviction policy matters more than pool size past a point.</p>
+<h2>Why small caches work: skew</h2>
+<p>Real access is Zipf-skewed: a few pages are hot, most are cold. With Zipf s=1 over a 100,000-page dataset, a cache holding just 0.1% of the dataset already serves <strong>42.9%</strong> of reads; 1% serves 61.9%; 10% serves 81.0%; 25% serves 88.5%.</p>
+<p><img alt="Zipf" src="assets/buffer_zipf.png" /></p>
+<p>This is the arithmetic behind the folk rule "shared_buffers = 25% of RAM" (Postgres default is a deliberately tiny 128 MB). You are not caching the database; you are caching the skew. It also explains the cliff: when the working set grows past the pool, hit ratio falls off the Zipf curve fast, and latency follows the chart above in reverse.</p>
+<h2>Eviction: clock sweep, not LRU</h2>
+<p>Strict LRU — move every touched page to the front of a list — needs a shared lock on a hot structure on every access. Postgres instead uses a <strong>clock sweep</strong>: each buffer carries a usage counter (0 to 5), incremented on access; a hand sweeps round, decrementing counters, and evicts the first unpinned buffer at zero. A page touched five times survives five laps untouched. Approximate recency, almost no contention. InnoDB uses a segmented LRU with a midpoint insertion point for the same reason: newly read pages enter at the midpoint, so a flood of one-touch pages cannot flush the hot segment before proving themselves.</p>
+<h2>Why it breaks: the scan that eats the cache</h2>
+<p>A sequential scan reads every page of a big table exactly once — the worst possible citizen for a recency cache. In the notebook's simulation, a 10,000-page scan through a plain LRU pool evicts the entire 1,000-page hot set: <strong>0 of 1,000 hot pages survive</strong>, and the next thousand OLTP queries all miss. Postgres defends with a <strong>ring buffer</strong>: a scan of a table larger than a quarter of <code>shared_buffers</code> runs through a small dedicated ring (~256 KB, 32 buffers) that it recycles, leaving the rest of the pool untouched. Same simulation with the ring: <strong>1,000 of 1,000 survive</strong>.</p>
+<p><img alt="Scan ring" src="assets/buffer_scan_ring.png" /></p>
+<p>The defense has edges. A reported October 2026 case: with data checksums on (the Postgres 18 default) and a freshly loaded, unvacuumed table, the first scan after a checkpoint sets hint bits, writes WAL, and its ring buffers keep getting rejected — the scan degrades to the normal sweep and filled 99% of the cache with the scanned table. Scan resistance is a mechanism, not a guarantee; <code>pg_buffercache</code> tells you what is actually resident.</p>
+<h2>Why the hit ratio lies</h2>
+<p>The hit ratio is an average over time and over all pages. A few ultra-hot index root pages can produce millions of hits while a nightly job churns everything else — 99% on the dashboard, cold misses on every real query. A bad plan inflates it too: an index scan that revisits the same pages counts every revisit as a hit. Read it per-table (<code>pg_statio_user_tables</code>), per-query (<code>EXPLAIN (ANALYZE, BUFFERS)</code>), and alongside <code>pg_stat_io</code> — never as a single number. Healthy OLTP runs 99%+; warm analytics 80–95%; cold scans 0–50% and no tuning fixes a working set bigger than RAM.</p>
+<h2>Double buffering: paying twice for the same page</h2>
+<p>Postgres reads through the OS, so a warm page sits in <code>shared_buffers</code> <em>and</em> the OS page cache. On a 64 GB box with 16 GB of <code>shared_buffers</code>, up to 16 GB of page cache is duplicate copies.</p>
+<p><img alt="Double buffering" src="assets/buffer_double.png" /></p>
+<p>That is why <code>shared_buffers</code> past ~40% of RAM rarely helps Postgres specifically, while InnoDB — which bypasses the OS cache with direct I/O — happily takes 70–80%. Same concept, opposite sizing, decided by who owns the second copy.</p>
+<h2>Interview angle, real-world angle</h2>
+<p>"How does a database cache pages?" Answer: fixed-size pages, a pool in RAM, approximate-LRU eviction (clock sweep / segmented LRU) to avoid lock contention, scan-resistant rings so one-pass reads cannot flush the hot set, and skew arithmetic — 1% of the dataset cached can serve 62% of reads. In production: hit ratio per table not global, oldest evidence from <code>pg_buffercache</code>, and suspicion when a "99% hit ratio" coexists with slow queries.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>Buffer pool: 8 KB pages cached in RAM; hit ~0.002 ms vs NVMe miss ~0.2 ms in the stated model. 90% → 99% hit ratio = 5.5x effective latency cut.</li>
+<li>Zipf skew is why small pools work: 1% of a 100k-page dataset cached serves 61.9% of reads.</li>
+<li>Eviction is approximate LRU (Postgres clock sweep, usage counter capped at 5) — recency without a global lock.</li>
+<li>One 10,000-page scan evicts 1,000/1,000 hot pages under plain LRU; Postgres's 256 KB ring buffer leaves 1,000/1,000 standing.</li>
+<li>The global hit ratio lies by averaging; read it per-table and per-query. Postgres double-buffers through the OS cache — size <code>shared_buffers</code> accordingly (~25% of RAM).</li>
+</ul>
+<p><em>Season 4, Part 4. Companion notebook: <code>buffer_pool_measured.ipynb</code> — effective-latency table, Zipf hit-ratio curve, the scan-vs-ring simulation, and page-count sizing, all runnable. Follow me on dev.to for Part 5 of Season 4 — storage engines, plainly, one concept at a time.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/buffer_pool_measured.ipynb">buffer_pool_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

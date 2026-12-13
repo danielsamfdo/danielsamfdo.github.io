@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Valid JSON, Wrong Answer: Gemini Structured Output and Function Calling, Measured | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>Valid JSON, Wrong Answer: Gemini Structured Output and Function Calling, Measured</h1>
+<div class="meta">2026-12-13 &middot; GDE #25 / Gemini structured output & function calling on Vertex (rule of three 0.6%@500, compounding 81.8%@20 fields, declaration tax $1,125/1M req @10 tools)</div>
+<article class="post">
+<p>GDE #25. Yesterday's post was picking a model from Vertex AI Model Garden. Today's is making the picked model return something your code can trust. Gemini on Vertex gives you two constrained paths — structured output (<code>responseMimeType: application/json</code> plus <code>responseSchema</code> or <code>responseJsonSchema</code>) and function calling (up to 128 function declarations per request, modes including <code>ANY</code> and <code>VALIDATED</code>). Both constrain decoding so the output matches your schema. Neither guarantees the answer is <em>right</em>. That gap, measured, is the whole post.</p>
+<h2>The ELI5 version</h2>
+<p>Asking a model for JSON in the prompt is asking a toddler to colour inside the lines. Structured output is a stencil: the decoder is only allowed to pick tokens that keep the output consistent with your schema — right fields, right types, values inside your enums. Function calling is the same stencil pointed at tool arguments instead of the final answer, with a bonus: the arguments arrive as a structured object, so there is no JSON string for your code to parse and fail on. The stencil guarantees the <em>shape</em>. It says nothing about whether <code>severity: "high"</code> was the correct call.</p>
+<p><img alt="Constraint ladder" src="assets/gemini_constraint_ladder.png" /></p>
+<p>Four rungs: prompt-only (markdown fences, trailing commentary, trailing commas), JSON MIME type (valid JSON, any shape), schema-constrained structured output, and function calling. Production extraction belongs on the top two rungs. The interesting failures live above them.</p>
+<h2>What zero failures in 500 calls actually proves</h2>
+<p>The lineup for this post said "function-call success rate over 500 calls." Here is the trap in that number. If you run 500 calls and see zero schema violations, the rule of three says the true failure rate could still be up to <strong>0.6%</strong> at 95% confidence (3/500). At 100 calls it could be 3%. You need 2,000 clean calls to push the bound to 0.15%, and 5,000 for 0.06%.</p>
+<p><img alt="Rule of three" src="assets/gemini_rule_of_three.png" /></p>
+<p>This is not hypothetical pessimism. A measured October 2026 study ran 1,330 live Gemini extraction calls across structured output and forced function calling and recorded zero schema violations — including 85 adversarial tickets asking for out-of-enum values. That is genuinely good, and it still only bounds the violation rate below ~0.23%. Schema violations are now the rare failure. Budget your eval for the common one.</p>
+<h2>The common failure: valid shape, wrong fields, compounding</h2>
+<p>Suppose each field is semantically correct 99% of the time — a strong extractor. A 5-field record is all-correct 95.1% of the time. A 20-field record: <strong>81.8%</strong>. A 50-field record: <strong>60.5%</strong>. At 99.5% per field, 20 fields still only gives 90.5% all-correct.</p>
+<p><img alt="Compounding" src="assets/gemini_compounding.png" /></p>
+<p>Two consequences. First, report per-record accuracy, not per-field: your downstream system consumes records. Second, the failure mode of a constrained decoder is <em>quiet substitution</em> — when the truth does not fit your enum, the model must pick a legal value, and it does, without flagging it. An unconstrained model might emit <code>"severity": "critical"</code> and your parser would catch it. The stencil converts loud errors into silent ones. Mitigation: give every enum an explicit <code>unknown</code>/<code>other</code> escape value, and measure how often it is chosen. A rising <code>unknown</code> rate is your early-warning signal; a flat zero usually means substitution is happening somewhere you cannot see.</p>
+<h2>The declaration tax</h2>
+<p>Schemas and tool declarations are input tokens, resent on every request. At a stated 150 tokens per tool declaration and an illustrative $0.75 per 1M input tokens: 1 tool costs $112.50 per million requests, 10 tools <strong>$1,125</strong>, 25 tools <strong>$2,812.50</strong> — before the model reads a single word of user input. One 300-token response schema costs $225 per million.</p>
+<p><img alt="Declaration tax" src="assets/gemini_declaration_tax.png" /></p>
+<p>The October study above measured function calling at roughly 5x the prompt tokens of structured output for the same extraction. So: use structured output when you need a record, function calling when you need an action, and prune tool lists per route instead of declaring all 128 everywhere. Prompt caching (Dec 1's post) softens this where the prefix is stable — declarations are the most cacheable part of the request.</p>
+<h2>Why it breaks</h2>
+<p><strong>Schema dialect drift.</strong> Gemini has two dialects: <code>responseSchema</code> (Google's OpenAPI-style Schema, uppercase types, <code>propertyOrdering</code>) and <code>responseJsonSchema</code> (a subset of standard JSON Schema). Some keywords are silently stripped or ignored rather than rejected — a <code>maxLength</code> you rely on may not be enforced. Validate server-side anyway; treat the schema as a strong prior, not a proof.</p>
+<p><strong>Retries hide the rate.</strong> Unconstrained JSON at a 2% invalid rate costs an expected 1.0204 calls per request — cheap in tokens, expensive in tail latency, because the retry is a second full generation. Constrained decoding removes most of that tail. Measure p99, not mean.</p>
+<p><strong>Thought signatures and multi-turn state.</strong> Gemini 3 function calling returns an opaque <code>thought_signature</code> that must round-trip in multi-turn tool use. Drop it and quality degrades in ways that look like model flakiness. Log it, pass it back verbatim.</p>
+<h2>The reliability checklist</h2>
+<ol>
+<li>Constrain: schema for records, function calling for actions. Never prompt-only JSON in production.</li>
+<li>Escape values in every enum (<code>unknown</code>), and alert on their rate.</li>
+<li>Validate semantics server-side: ranges, cross-field rules, referential checks. The schema is the floor.</li>
+<li>Eval per-record, 500+ cases minimum, and quote the rule-of-three bound next to any "zero failures" claim.</li>
+<li>Prune declarations per route; cache the stable prefix.</li>
+</ol>
+<h2>Takeaways</h2>
+<ul>
+<li>Structured output and function calling constrain decoding to your schema — shape is solved, semantics are not.</li>
+<li>Zero failures in 500 calls bounds the violation rate at 0.6%, not 0%. 2,000+ clean calls for a 0.15% bound.</li>
+<li>Per-field accuracy compounds: 99% × 20 fields = 81.8% all-correct records.</li>
+<li>Constrained decoders substitute quietly when truth does not fit the enum — ship an <code>unknown</code> escape and watch its rate.</li>
+<li>Declarations are resent every request: 10 tools ≈ $1,125 per million requests at Flash-tier input prices. Prune and cache.</li>
+</ul>
+<p><em>GDE lane #25. Companion notebook: <code>gemini_structured_output_reliability.ipynb</code> — rule-of-three bounds, compounding, declaration tax, retry expectation, and a minimal semantic validator, all runnable without an API key. Honesty note: the 1,330-call zero-violation figure is an independent October 2026 measurement, not mine; token and price figures are stated models — re-run the notebook with your schema sizes and rates.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/gemini_structured_output_reliability.ipynb">gemini_structured_output_reliability.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
