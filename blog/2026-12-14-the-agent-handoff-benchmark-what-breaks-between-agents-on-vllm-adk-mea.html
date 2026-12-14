@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Agent-Handoff Benchmark: What Breaks Between Agents on vLLM + ADK, Measured | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>The Agent-Handoff Benchmark: What Breaks Between Agents on vLLM + ADK, Measured</h1>
+<div class="meta">2026-12-14 &middot; GDE #26 flagship / agent-handoff benchmark on vLLM + ADK (compounding 77.4%@5 hops, checkpoint 96.4%, prefix-cache prefill 48k vs 8k, sample size 902/arm)</div>
+<article class="post">
+<p>This is GDE post #26, the flagship companion to the vLLM and ADK lanes: an agent-handoff reliability benchmark — the protocol, and the arithmetic it is built to measure. The headline number is not a model score. It is a multiplication: five agents that are each 95% reliable on their own step deliver <strong>77.4%</strong> end-to-end success. Ten deliver <strong>59.9%</strong>. Nothing is broken. The handoffs are doing exactly what probability says they will.</p>
+<p>Honesty note up front: the figures below are computed in the companion notebook from stated per-hop rates, not production telemetry from a live fleet. That is the point of a benchmark protocol — it fixes the cases, the scoring, and the sample size <em>before</em> anyone runs it, so the eventual live numbers cannot be cherry-picked. Where a number is a model, it says so.</p>
+<h2>The ELI5 version</h2>
+<p>A multi-agent system is a relay race. Each runner can be fast and still drop the baton. Agent A researches, hands a summary to B; B acts, hands a result to C; C verifies. Every handoff is a place where detail gets summarized away, a partial failure gets reported as success, or an instruction buried in A's input rides along into B's context with B's privileges. Testing each agent alone measures the runners. The benchmark measures the baton passes.</p>
+<h2>Why it breaks: compounding</h2>
+<p><img alt="Compounding" src="assets/handoff_compounding.png" /></p>
+<p>At 95% per hop, success by chain length is 95.0 / 90.2 / 85.7 / 77.4 / 59.9% at 1 / 2 / 3 / 5 / 10 handoffs. A four-stage chain (triage, research, act, verify) is already at <strong>81.5%</strong> before any single agent does anything unusually wrong.</p>
+<p><img alt="Stages" src="assets/handoff_stages.png" /></p>
+<p>And independence is the generous assumption. A wrong assumption at hop one is treated as fact at hop two and elaborated at hop three — errors correlate, so real chains can do worse than the multiplication, never better by luck alone.</p>
+<h2>The fix that pays: a checkpoint at every boundary</h2>
+<p>Treat each handoff like an API between services: a typed schema (status, payload, provenance, uncertainty), validated in deterministic code — in ADK terms, a Workflow graph edge, not a prompt asking the next agent to please check. In the notebook's model, a checkpoint that catches 90% of bad handoffs and retries once cuts the effective per-hop failure from 5.0% to <strong>0.725%</strong>, and five-hop success rises from 77.4% to <strong>96.4%</strong>. Ten hops: 59.9% to <strong>93.0%</strong>. One schema check per boundary buys more reliability than a model upgrade at any single stage, because it attacks the exponent, not the base.</p>
+<p>The three failure modes the schema must catch, in order of how often they bite: lossy summarisation (the detail died in A's summary — fix: structured fields, not prose), error swallowing (A failed partially and sounded fine — fix: explicit status the consumer must check), and instruction leakage (untrusted text crossing into a more privileged context — fix: provenance tags, and never let payload text become instructions).</p>
+<h2>The serving tax nobody budgets: prefix-cache invalidation</h2>
+<p><img alt="Prefill" src="assets/handoff_prefill.png" /></p>
+<p>On vLLM, prefix caching reuses the KV tensors of a shared prompt prefix. A handoff that swaps the system prompt and tool schemas at byte zero invalidates that prefix: the engine re-prefills the whole carried history. Stated model: 4,000 tokens of system prompt plus tools, 8,000 tokens of history, four handoffs. Naive full-history handoffs cost <strong>48,000 prefill tokens</strong>; keeping a shared prefix and handing over a 1,000-token structured brief costs <strong>8,000</strong> — a <strong>6.0x</strong> difference, paid in TTFT on every hop. Bounded hop budgets, cycle detection in code, and briefs instead of raw transcripts are serving optimizations, not just agent hygiene.</p>
+<h2>How the benchmark is scored</h2>
+<p><img alt="Sample size" src="assets/handoff_sample.png" /></p>
+<p>End-to-end success on a fixed case set is the headline; per-hop metrics are diagnostics only. And the case set must be big enough to mean anything: at 80% success, 50 cases give a 95% confidence interval <strong>±11.1 points</strong> — wider than most claimed improvements. 200 cases: ±5.5. Detecting a real 80% → 85% gain at 80% power needs about <strong>902 cases per arm</strong>; a 77.4% → 87% gain needs about 246. Any handoff benchmark reporting a 5-point win on 50 cases is reporting noise. The protocol therefore fixes: the case set, the schema at each boundary, a hop budget, full handoff logging (input, output, model, prompt version, tokens, duration, trace ID), and the sample size before the first run.</p>
+<h2>Interview angle, real-world angle</h2>
+<p>"How do you make multi-agent systems reliable?" Answer: count the handoffs, multiply the reliabilities, then put a deterministic checkpoint on every boundary — schema, status, provenance — with one bounded retry. Keep the shared prefix stable so vLLM's prefix cache survives the swap, hand over briefs not transcripts, and evaluate end-to-end on enough cases that the confidence interval is smaller than the effect you claim. Fewer agents with more context beats more agents with less, unless a tool, permission, or parallelism boundary forces the split.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>Five 95%-reliable agents = <strong>77.4%</strong> end-to-end; ten = <strong>59.9%</strong>. The handoff, not the agent, is the unit of failure.</li>
+<li>A schema checkpoint catching 90% of bad handoffs plus one retry: 77.4% → <strong>96.4%</strong> at five hops in the stated model.</li>
+<li>Full-history handoffs break vLLM prefix caching: <strong>48,000 vs 8,000</strong> prefill tokens over four handoffs (6.0x) in the stated model.</li>
+<li>50 benchmark cases = ±11.1 points of noise; a 5-point claim needs ~<strong>902 cases per arm</strong>. Fix the protocol before running it.</li>
+</ul>
+<p><em>GDE post #26 — flagship of the vLLM + ADK lanes. Companion notebook: <code>agent_handoff_benchmark.ipynb</code> — compounding table, checkpoint model, prefill arithmetic, and sample-size math, all runnable. Follow me on dev.to for Lane E: vLLM serving internals, measured, starting with prefix caching.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/agent_handoff_benchmark.ipynb">agent_handoff_benchmark.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

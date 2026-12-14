@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 4, Part 5: B+ Trees: A Billion Rows, Three Page Reads | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 4, Part 5: B+ Trees: A Billion Rows, Three Page Reads</h1>
+<div class="meta">2026-12-14 &middot; System design (Season 4, Part 5 — B+ trees, fanout 1016, height 3 ~103M rows, random-key fill 69% vs 95%)</div>
+<article class="post">
+<p>Season 4 is storage engines, plainly: Part 1 LSM trees, Part 2 the write-ahead log, Part 3 MVCC, Part 4 the buffer pool. Part 5 is the structure the buffer pool exists to cache: the <strong>B+ tree</strong>. The hook is a failure-rate inversion — a binary search tree over a billion rows needs <strong>30 page reads</strong> per lookup; a B+ tree needs <strong>3</strong>. Same O(log n). Wildly different base.</p>
+<h2>The ELI5 version</h2>
+<p>A database reads in pages: 16 KB in InnoDB, 8 KB in Postgres. A binary tree puts one key per node, so each page read buys one comparison. A B+ tree sizes each node to exactly one page and packs it with keys: internal nodes hold only separator keys and child pointers (no row data), and all rows live in the leaves, which are linked left-to-right like a sorted list. One page read buys hundreds of comparisons, done by binary search in RAM.</p>
+<h2>The fanout arithmetic</h2>
+<p><img alt="Height" src="assets/btree_height.png" /></p>
+<p>InnoDB, 16 KB page, 8-byte key, 8-byte pointer, ~128 bytes of header: fanout = (16,384 − 128) / 16 = <strong>1,016 children per internal page</strong>. At 100 rows per leaf page: height 2 indexes ~101,600 rows, height 3 ~<strong>103 million</strong>, height 4 ~105 billion. Three page reads — root, one internal level, leaf — and the top two levels are almost always already in the buffer pool (Part 4), so a warm lookup is often one real disk read.</p>
+<p><img alt="Reads" src="assets/btree_reads.png" /></p>
+<h2>Why it breaks: wide keys and random keys</h2>
+<p><img alt="Fanout" src="assets/btree_fanout.png" /></p>
+<p>Fanout is bought with key size. At 16 KB pages, fanout falls from 1,016 (8-byte key) to 677 (16 B), 406 (32 B), 225 (64 B), and <strong>119</strong> at 128 bytes. A fat composite key or a long string primary key quietly adds a tree level — one more page read on every lookup, forever.</p>
+<p><img alt="Fill" src="assets/btree_fill.png" /></p>
+<p>Insert pattern decides fill. Sequential keys (auto-increment, time-ordered UUIDv7) always land on the rightmost leaf: pages fill to ~95% before splitting. Random keys (UUIDv4) insert everywhere, splitting pages around half-full, for ~69% average fill — <strong>~38% more leaf pages</strong> for the same rows, and every split is a write plus a separator pushed to the parent. Splits propagate up; a root split is the only way the tree grows taller, which is why height changes are rare, global events.</p>
+<h2>Range scans: the "+" earns its keep</h2>
+<p>Because leaves are linked in key order, a range query descends once, then walks leaves sequentially — no climbing back up. <code>WHERE created_at BETWEEN ...</code> reads contiguous leaf pages, which the OS and SSD can prefetch. This is the structural difference from a hash index (point lookups only) and from the LSM tree of Part 1, which trades read amplification for write speed: B+ trees update in place and pay random-write cost; LSMs append and pay compaction. Neither is better; they are opposite ends of one trade-off.</p>
+<h2>Interview angle, real-world angle</h2>
+<p>"How does a database index a billion rows?" Answer: page-sized nodes, fanout ~1,000, height 3, data only in linked leaves, internal levels cached in the buffer pool. In production: keep primary keys narrow and sequential, watch fill factor and page splits on random-key tables, and remember a secondary index lookup is two tree descents (secondary leaf holds the primary key, then the clustered tree) unless the index covers the query.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>Fanout <strong>1,016</strong> at 16 KB pages / 8-byte keys: height 3 ≈ 103M rows, height 4 ≈ 105B. Billion-row lookup = <strong>3 page reads</strong>, not 30.</li>
+<li>Internal nodes are pure routing; rows live in linked leaves — that is what makes range scans sequential.</li>
+<li>Wide keys shrink fanout (128-byte key → 119) and can add a level to every lookup.</li>
+<li>Random UUIDv4 keys: ~69% page fill vs ~95% sequential — ~<strong>38% more pages</strong>, plus split churn. Prefer time-ordered keys.</li>
+</ul>
+<p><em>Season 4, Part 5. Companion notebook: <code>btree_fanout_measured.ipynb</code> — fanout, height, key-size, and fill arithmetic, all runnable. Follow me on dev.to for Part 6 of Season 4 — storage engines, plainly, one concept at a time.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/btree_fanout_measured.ipynb">btree_fanout_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
