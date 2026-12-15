@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prefix Caching in vLLM: The Timestamp That Costs You 8x TTFT | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>Prefix Caching in vLLM: The Timestamp That Costs You 8x TTFT</h1>
+<div class="meta">2026-12-15 &middot; GDE #27 / vLLM prefix caching (hash chain, 16-token blocks, timestamp-first 0% hit, TTFT 93.9->12.0ms modeled, multi-turn reuse 91.1->97.5%)</div>
+<article class="post">
+<p>Two requests, same 2,048-token system prompt, same 300-token question. One puts the system prompt first: modeled time-to-first-token (TTFT) <strong>12.0 ms</strong>. The other puts an 11-token timestamp first, the way many chat templates quietly do: <strong>93.9 ms</strong> — the no-cache number. Nothing about the model changed. The prefix did. That is the whole lesson of vLLM's automatic prefix caching (APC): it reuses a <em>prefix</em>, not a system prompt, and anything unique at position zero zeroes the hit rate.</p>
+<h2>The ELI5 version</h2>
+<p>Prefill is the pass that reads your whole prompt before the first output token. In a causal model, the key/value (KV) state for token <em>i</em> depends only on tokens 0..<em>i</em>, so two prompts that start identically have identical KV for the shared start. vLLM stores KV in fixed blocks — <strong>16 tokens</strong> by default on CUDA — and hashes each block together with its parent block's hash. That hash chain means a block's identity encodes the entire prefix before it. On a new request, vLLM walks the hashes from the start, reuses every matching block, and stops at the first miss. Everything after a miss must miss too, because its hash chain diverged.</p>
+<p>Enable it with <code>--enable-prefix-caching</code>, and measure it with <code>--enable-prompt-tokens-details</code> (per-request <code>cached_tokens</code>) plus the Prometheus counters <code>vllm:prefix_cache_hits</code> / <code>vllm:prefix_cache_queries</code>. If you are not watching those two numbers, you do not know whether APC is paying.</p>
+<h2>The measured arithmetic</h2>
+<p><img alt="TTFT" src="assets/prefix_ttft.png" /></p>
+<p>Model: prefill at 25,000 tokens/s (swap in your measured rate; the ratios are the point). System-first: 2,048 of 2,348 tokens hit, 300 recomputed, TTFT 93.9 → <strong>12.0 ms, 7.8x</strong>. Add 6,000 tokens of shared conversation history and the gap widens: 8,048 hit, still 300 recomputed, 333.9 → <strong>12.0 ms, 27.8x</strong>. Prefix caching attacks prefill only — decode speed (tokens/s) does not move, and vLLM's own docs are explicit that there is no gain when long generations dominate or prompts share no prefix.</p>
+<p><img alt="Turns" src="assets/prefix_turns.png" /></p>
+<p>Multi-turn chat is where APC compounds. With a 2,048-token system prompt, history growing 800 tokens/turn, and a 200-token new message: turn 1 reuses <strong>91.1%</strong> of the prompt, turn 8 reuses <strong>97.5%</strong>, and recompute stays flat at <strong>200 tokens per turn</strong> while the prompt grows from 2,248 to 7,848 tokens. Without APC, every turn re-prefills the entire history — quadratic total work over a conversation. With it, per-turn prefill is roughly constant.</p>
+<h2>Why it breaks: blocks, eviction, and ordering</h2>
+<p><img alt="Blocks" src="assets/prefix_blocks.png" /></p>
+<p>Hits come in whole blocks. A 50-token shared prefix yields a <strong>48-token</strong> hit; 500 shared yields 496; only the block-aligned 2,048 hits in full. The last token is always computed (the cache stores KV, not logits), so even an identical prompt recomputes at least a block. Practical rule: pad or trim shared templates toward block multiples, and never put per-request data — timestamps, request IDs, user names — before the shared part. Put volatile fields last, after everything reusable.</p>
+<p><img alt="Pool" src="assets/prefix_pool.png" /></p>
+<p>Cached blocks live in the same GPU KV pool as live requests, evicted LRU-style under pressure. A 256k-token pool holds <strong>128</strong> distinct 2k-token prefixes; a 64k pool holds 32. Past that, your hit rate is an eviction lottery — which is why prefix-aware routing (sending same-prefix requests to the replica that already holds them) is the next lever, and a later post in this series. One security note from the design docs: default hashing is <code>sha256</code>; faster non-cryptographic options carry a theoretical multi-tenant collision risk, and <code>cache_salt</code> exists to isolate tenants who must never share blocks.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>APC reuses a <strong>prefix</strong>: unique tokens first (timestamp, ID) → <strong>0% hit rate</strong>, TTFT 93.9 ms vs 12.0 ms system-first in our model — an <strong>8x</strong> self-inflicted tax.</li>
+<li>Multi-turn is the compounding case: reuse 91.1% → 97.5% by turn 8, recompute flat at 200 tokens/turn.</li>
+<li>Hits are whole <strong>16-token blocks</strong> (50 shared → 48 hit); align templates, volatile fields last.</li>
+<li>Pool size caps distinct prefixes (256k pool ≈ 128 × 2k prefixes); watch <code>prefix_cache_hits/queries</code>, not vibes.</li>
+</ul>
+<p><em>GDE series, Lane E #27. Companion notebook: <code>vllm_prefix_caching_measured.ipynb</code> — block-hit, multi-turn, and pool arithmetic, all runnable. Honesty note: TTFT figures are a stated-rate model (25k tok/s prefill), not GPU telemetry; block size, hash-chain, and metrics details are from vLLM's current docs/design.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/vllm_prefix_caching_measured.ipynb">vllm_prefix_caching_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
