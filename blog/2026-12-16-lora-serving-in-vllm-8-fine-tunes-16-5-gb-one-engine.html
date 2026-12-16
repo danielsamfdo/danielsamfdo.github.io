@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LoRA Serving in vLLM: 8 Fine-Tunes, 16.5 GB, One Engine | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>LoRA Serving in vLLM: 8 Fine-Tunes, 16.5 GB, One Engine</h1>
+<div class="meta">2026-12-16 &middot; GDE #28 / LoRA serving in vLLM (8 adapters 16.46GB vs 128GB, rank ceiling waste 1.84 vs 0.46GB, Zipf slot coverage 57.3%@8)</div>
+<article class="post">
+<p>Eight fine-tunes of an 8B model, served the naive way, is eight copies of the weights: <strong>128 GB</strong> of GPU memory before a single KV cache block. Served as LoRA adapters on one shared base in vLLM, the same eight fine-tunes cost <strong>16.46 GB</strong> — one 16 GB base plus 8 × 57.5 MB of rank-16 adapters. That is <strong>7.8x less memory</strong>, and the requests for different adapters still batch together in the same forward pass. This post is the arithmetic of when that works, and the two knobs that quietly give the memory back.</p>
+<h2>The ELI5 version</h2>
+<p>A LoRA fine-tune does not rewrite the model. It learns a small correction, stored as two thin matrices (A and B) per targeted layer, so the effective weight is <code>W + B·A</code>. At serving time vLLM keeps one copy of <code>W</code> and computes <code>x·W + (x·A)·B</code> on the fly, with a <em>different</em> A and B per request. The kernels that make mixed batches work come from Punica: a "shrink" kernel computes <code>x·A</code> for every token using that token's adapter, and an "expand" kernel multiplies by the matching <code>B</code> and adds it to the base output. Turn it on with <code>--enable-lora</code>, register adapters with <code>--lora-modules name=path</code>, and clients pick one by putting its name in the request's <code>model</code> field — each adapter shows up in <code>/v1/models</code> next to the base.</p>
+<h2>The measured arithmetic</h2>
+<p><img alt="Memory" src="assets/lora_memory.png" /></p>
+<p>Anchor: an all-linear (q, k, v, o, gate, up, down) rank-32 adapter on an 8B model is roughly <strong>115 MB</strong> in FP16. Adapter size scales linearly with rank, so rank 16 is 57.5 MB and rank 64 is 230 MB. Eight rank-16 adapters total <strong>460 MB — 2.9% of the base model</strong>. The compute tax is similarly small in FLOPs: a rank-16 adapter is ~28.7M parameters against 8B base, about <strong>0.36%</strong> extra multiply-adds per token. The real overhead is kernel launches and segmented-GEMM inefficiency at small batch, not arithmetic — which is why multi-LoRA shines at batch sizes where the base GEMMs already dominate.</p>
+<p><img alt="Rank" src="assets/lora_rank.png" /></p>
+<h2>Why it breaks: slots, rank ceilings, and skew</h2>
+<p>Three flags decide everything. <code>--max-loras</code> (default <strong>1</strong>) is how many <em>distinct</em> adapters may appear in one batch — also the number of GPU slots. <code>--max-cpu-loras</code> (default: equal to max-loras) is how many parsed adapters sit in CPU RAM ready to swap in. <code>--max-lora-rank</code> (default <strong>16</strong>) caps the rank any adapter may have, and every GPU slot is allocated at that maximum rank.</p>
+<p><img alt="Slots" src="assets/lora_slots.png" /></p>
+<p>Failure one: <strong>the rank ceiling tax.</strong> If your adapters are rank 16 but you set <code>--max-lora-rank 64</code> "just in case," 8 slots reserve <strong>1.84 GB</strong> instead of 0.46 GB. The wasted 1.38 GB comes straight out of the KV cache pool — fewer concurrent sequences, for nothing. Set the ceiling to the highest rank you actually trained.</p>
+<p>Failure two: <strong>slot starvation under skew.</strong> A request whose adapter would be the (max_loras + 1)-th distinct adapter in a batch waits. With Zipf-distributed traffic over 64 adapters, 8 GPU slots cover only <strong>57.3%</strong> of requests; 16 slots cover 71.3%, 32 cover 85.6%. The rest pay a CPU→GPU swap — about <strong>3.6 ms</strong> for a rank-16 adapter at 16 GB/s PCIe, 14.4 ms at rank 64 — or queue behind the batch. Size <code>max_loras</code> to the adapters <em>busy at the same moment</em>, not the adapters that exist, and keep the long tail warm with a generous <code>--max-cpu-loras</code>: 64 rank-16 adapters in CPU RAM is only <strong>3.68 GB</strong>.</p>
+<p><img alt="Tiers" src="assets/lora_tiers.png" /></p>
+<h2>Takeaways</h2>
+<ul>
+<li>One base + 8 rank-16 adapters: <strong>16.46 GB vs 128 GB</strong> for eight full copies — 7.8x, with mixed-adapter batching via Punica shrink/expand kernels.</li>
+<li>Adapter size is linear in rank (r=16 → 57.5 MB, r=64 → 230 MB on an 8B all-linear adapter); FLOPs tax at r=16 is ~0.36%.</li>
+<li><code>--max-lora-rank</code> above your real rank wastes KV-cache memory: 8 slots at ceiling 64 reserve 1.84 GB vs 0.46 GB needed.</li>
+<li><code>--max-loras</code> defaults to 1. Under Zipf traffic over 64 adapters, 8 slots cover 57% of requests; pair slots with <code>--max-cpu-loras</code> so misses swap in ~4 ms instead of reloading from disk.</li>
+</ul>
+<p><em>GDE series, Lane E #28. Companion notebook: <code>vllm_lora_serving_measured.ipynb</code> — adapter sizing, rank-ceiling waste, and slot-coverage arithmetic, all runnable. Honesty note: memory and coverage figures are stated-anchor arithmetic (115 MB at r=32, Zipf traffic), not GPU telemetry; flag defaults and kernel design are from vLLM's current LoRA docs and the Punica design.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/vllm_lora_serving_measured.ipynb">vllm_lora_serving_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

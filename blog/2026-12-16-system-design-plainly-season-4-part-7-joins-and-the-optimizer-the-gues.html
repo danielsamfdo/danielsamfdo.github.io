@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 4, Part 7: Joins and the Optimizer: The Guess That Runs Your Query | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 4, Part 7: Joins and the Optimizer: The Guess That Runs Your Query</h1>
+<div class="meta">2026-12-16 &middot; System design (Season 4, Part 7 — joins & optimizer, crossover ~1010 outer rows, estimate miss 1980x)</div>
+<article class="post">
+<p>A query that should take <strong>20 ms</strong> takes <strong>40 seconds</strong> — a <strong>1,980x</strong> slowdown — and nothing is broken. No lock, no disk failure, no bad code. The database simply guessed wrong about how many rows a filter would return, picked a join algorithm that is brilliant for 10 rows and catastrophic for 2,000,000, and executed the plan faithfully. This part is about the three join algorithms, the crossover points between them, and why the optimizer's row-count guess is the most consequential number in your database.</p>
+<h2>The ELI5 version</h2>
+<p>Joining two tables means matching rows on a key — orders to customers, say. There are three classic ways. <strong>Nested loop:</strong> for each row on the left, look up matches on the right (ideally via an index). <strong>Hash join:</strong> load the smaller side into an in-memory hash table, then stream the larger side past it, probing once per row. <strong>Merge join:</strong> walk both sides in sorted key order, in lockstep, like zipping two sorted lists. SQL does not say which one to use. The <strong>optimizer</strong> chooses, by estimating how many rows each step produces (cardinality estimation, from sampled statistics: histograms, most-common-value lists) and pricing each candidate plan. It is guessing — educated guessing, but guessing — because it cannot know the true row counts without running the query.</p>
+<h2>The measured arithmetic</h2>
+<p><img alt="Crossover" src="assets/join_crossover.png" /></p>
+<p>Stated-rate model: an index lookup costs 0.02 ms (cached), hash probing runs at 50M rows/s. Nested loop cost is outer rows × lookup: 10 outer rows = <strong>0.2 ms</strong>, 1,000 = 20 ms, 100,000 = 2 seconds. A hash join building on 10,000 rows and probing 1,000,000 costs <strong>20.2 ms</strong> regardless of how selective the filter was. The crossover sits at about <strong>1,010 outer rows</strong>: below it, nested loop wins and it is not close; above it, hash wins and the gap grows linearly. Merge join matches hash (~22 ms in this model) <em>only if both inputs arrive sorted</em> — from an index or a previous step. Sorting 1M rows first costs ~<strong>20M comparisons</strong> before the merge even starts, which is why merge is the specialist: pre-sorted inputs, or output needed in key order anyway.</p>
+<p><img alt="Plans" src="assets/join_plans.png" /></p>
+<h2>Why it breaks: the estimate is the plan</h2>
+<p><img alt="Estimate" src="assets/join_estimate.png" /></p>
+<p>Here is the classic incident, priced. Statistics say a filter returns 10 rows, so the optimizer picks a nested loop: planned cost 0.2 ms. Reality — after a data shift, a new tenant, a status value that exploded — is 2,000,000 rows. The plan does 2,000,000 index lookups: <strong>40,000 ms</strong>, where a hash join would have taken ~20 ms. The algorithm did not change; the guess did. And errors compound: each join's output estimate feeds the next join's pricing, so a 10x miss at each of three joins is a <strong>1,000x</strong> plan-cost error at the top of the tree. This is why optimizers are reliable at 2–4 tables and increasingly shaky past 8–10: the guesses multiply.</p>
+<p><img alt="Compound" src="assets/join_compound.png" /></p>
+<p>The defenses are unglamorous and effective. Keep statistics fresh (<code>ANALYZE</code> after bulk loads — stale stats are the number-one cause). Read <code>EXPLAIN ANALYZE</code> estimated-vs-actual rows; a 100x gap on any node is the bug, whatever the total time says. Beware correlated columns: <code>city</code> determines <code>country</code>, but the optimizer may assume independence and underestimate a two-filter combination by orders of magnitude. And when a plan flip-flops between runs, that is a cardinality estimate sitting near a crossover — the fix is better statistics or a rewritten query, not hope.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>Nested loop, hash, merge: the crossover in our model is <strong>~1,010 outer rows</strong> — below it index lookups win, above it hashing wins linearly.</li>
+<li>Merge join only competes pre-sorted; sorting 1M rows (~20M comparisons) first usually hands the win to hash.</li>
+<li>The optimizer prices plans from <em>estimated</em> rows. Estimate 10, get 2,000,000, and a 20 ms query runs <strong>40 s — 1,980x</strong> — with nothing technically broken.</li>
+<li>Estimation errors compound across joins (10x × 10x × 10x = 1,000x). Fresh statistics and estimated-vs-actual checks are the whole game.</li>
+</ul>
+<p><em>Season 4, Part 7 of System Design, Plainly. Companion notebook: <code>join_algorithms_measured.ipynb</code> — crossover, incident, and compounding arithmetic, all runnable. Follow along on dev.to for Part 8. Honesty note: times are a stated-rate model (0.02 ms lookup, 50M rows/s probing), not a benchmark of your database; the crossover logic is the point.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/join_algorithms_measured.ipynb">join_algorithms_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
