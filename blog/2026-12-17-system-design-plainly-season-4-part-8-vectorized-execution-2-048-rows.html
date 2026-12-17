@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 4, Part 8: Vectorized Execution: 2,048 Rows at a Time | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 4, Part 8: Vectorized Execution: 2,048 Rows at a Time</h1>
+<div class="meta">2026-12-17 &middot; System design (Season 4, Part 8 — vectorized execution, 300M vs 146k calls, 2048 cache fit, morsels)</div>
+<article class="post">
+<p>Run a filter over 100 million rows the classic way and your database makes <strong>300 million function calls</strong> before it finishes — three operators, one call per row each. Run it the vectorized way and it makes <strong>146 thousand</strong>. Same query, same answer, <strong>2,048x fewer calls</strong>. That one change is most of why analytical databases got 10–100x faster in the 2000s without new hardware.</p>
+<h2>The ELI5 version</h2>
+<p>The classic design is the Volcano (iterator) model, from 1994: every operator — scan, filter, aggregate — exposes <code>next()</code>, returning one row. The aggregate calls the filter, which calls the scan, 100 million times. Elegant, composable, and on modern CPUs, a disaster: a virtual function call, a branch, and a pointer chase to fetch one row, repeated until the CPU spends its life on bookkeeping.</p>
+<p>Vectorized execution (MonetDB/X100, 2005; DuckDB and ClickHouse today) changes the unit: operators pass <strong>chunks of ~2,048 rows</strong>, stored column by column. A filter receives 2,048 values in one contiguous array, runs a tight loop, and hands on a <em>selection vector</em> — the positions that matched. At 1% selectivity that is ~20 indices, <strong>40 bytes</strong>, instead of copying 20 rows.</p>
+<p><img alt="Calls" src="assets/vec_calls.png" /></p>
+<h2>The numbers</h2>
+<p>Put a price on the bookkeeping. At a conservative <strong>50 ns per operator call</strong>, Volcano's 300 million calls cost <strong>15 seconds</strong> of pure overhead. The actual work — compare, accumulate — at 5 ns per row per operator is <strong>1.5 seconds</strong>. The tax is 10x the work itself. Vectorized, the call overhead rounds to zero (146k calls ≈ 7 ms) and the tight loops can use SIMD: 8 int64 values per AVX-512 instruction, branchless, so a coin-flip predicate stops mispredicting — a 50%-selectivity branch mispredicts ~50 million times on 100M rows, roughly <strong>0.5 seconds</strong> of pipeline flushes at 3 GHz that the branchless loop never pays.</p>
+<p><img alt="Tax" src="assets/vec_tax.png" /></p>
+<p>Why 2,048 and not a million? Cache. One int64 column of 2,048 values is <strong>16 KB</strong> — fits in L1 (~48 KB), so a whole pipeline of operators can chew the same chunk without going back to RAM. A million-row chunk is <strong>8 MB per column</strong>: every operator pass streams from memory, and you have rebuilt the bottleneck you were escaping. Too small and call overhead returns; too large and cache misses return. 2,048 is the measured sweet spot, which is why DuckDB hard-codes it as <code>STANDARD_VECTOR_SIZE</code>.</p>
+<p><img alt="Cache" src="assets/vec_cache.png" /></p>
+<p>The partner idea is <strong>morsel-driven parallelism</strong> (HyPer, 2014): split the scan into morsels — say 100,000 rows each, 1,000 morsels for our table — and let 16 threads <em>claim</em> morsels from a queue instead of owning fixed partitions. In a seeded simulation with log-normal morsel costs, static equal-count partitioning finishes at <strong>103.5</strong> time units (one thread drew the fat partitions and everyone waits), dynamic claiming at <strong>87.5</strong>, against a perfect-balance floor of 84.5. Skew is the norm in real data; claiming work beats assigning it.</p>
+<p><img alt="Morsel" src="assets/vec_morsel.png" /></p>
+<h2>Why it breaks</h2>
+<p>Vectorization is an analytical superpower and a transactional liability. A point lookup — fetch user 42 — gains nothing from 2,048-row chunks; row-at-a-time with a B+ tree (Part 5) wins, which is why OLTP engines never switched. Strings and nested types resist tight SIMD loops; engines fall back to dictionary codes and per-value paths, and the speedup shrinks. User-defined functions written row-by-row break the pipeline entirely — one UDF can re-impose the Volcano tax on an otherwise vectorized plan. And late materialization cuts both ways: carrying selection vectors is cheap until a join needs actual values from many columns, at which point gathering scattered rows costs more than copying early would have. The interview answer and the real-world answer are the same: batch size is a cache decision, and the right execution model depends on whether your query touches ten rows or a hundred million.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>Volcano: <strong>300M operator calls</strong> for 100M rows × 3 operators; vectorized at 2,048 rows/chunk: <strong>146k</strong> — the 50 ns/call tax (15 s) was 10x the actual work (1.5 s).</li>
+<li><strong>2,048 is a cache number</strong>: 16 KB per int64 column fits L1; a 1M-row chunk is 8 MB and streams from RAM.</li>
+<li>Selection vectors make filtering nearly free to pass on: 1% selectivity = ~20 indices = 40 bytes.</li>
+<li>Morsel-driven claiming beat static partitioning <strong>87.5 vs 103.5</strong> in simulation — dynamic work-stealing is how vectorized engines use all cores under skew.</li>
+<li>Point queries, string-heavy predicates, and row-wise UDFs are where it breaks; OLTP stayed row-at-a-time for a reason.</li>
+</ul>
+<p><em>Season 4 is database internals, one mechanism per part. Follow me on dev.to for Part 9 — the next mechanism, same format: one concept, real numbers, a "why it breaks" section. Companion notebook: <code>vectorized_execution_measured.ipynb</code> — call counts, cache arithmetic, and the morsel simulation, all runnable. Honesty note: call/work costs are stated-anchor arithmetic (50 ns/call, 5 ns/row/op); the morsel figures are a seeded simulation, labelled as such.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/vectorized_execution_measured.ipynb">vectorized_execution_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
