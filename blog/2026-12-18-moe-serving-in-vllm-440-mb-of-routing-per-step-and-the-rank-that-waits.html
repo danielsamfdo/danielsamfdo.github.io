@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MoE Serving in vLLM: 440 MB of Routing per Step, and the Rank That Waits | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>MoE Serving in vLLM: 440 MB of Routing per Step, and the Rank That Waits</h1>
+<div class="meta">2026-12-18 &middot; GDE #30 / MoE serving in vLLM expert parallelism (440MB/rank/step, RDMA 6x compute floor, imbalance 2.77x->1.08x EPLB greedy)</div>
+<article class="post">
+<p>A mixture-of-experts model is a memory bargain and a networking bill. Anchor model for this post: 256 experts, top-8 routing, hidden size 7,168, 60 layers. The expert weights alone are <strong>676B parameters — 676 GB in FP8, 85 GB per GPU even after sharding across 8</strong> — while each token only activates <strong>21.1B</strong> expert parameters. That gap is the whole point of MoE. It is also why serving one is a routing problem: at batch 256, every decode step moves <strong>440 MB per GPU</strong> in expert dispatch and combine traffic, before a single expert does any math.</p>
+<h2>The ELI5 version</h2>
+<p>In a dense model, every token runs through the same weights, so you split weights across GPUs and swap partial sums (tensor parallel, yesterday's post). In an MoE model, a router picks 8 of 256 experts per token per layer. Expert parallelism (EP) puts different experts on different GPUs — 32 experts per GPU at EP8 — and ships each token to the GPUs holding its chosen experts. That shipping is an <strong>all-to-all</strong>: dispatch scatters tokens out, the experts run, combine gathers results back. It happens <strong>every MoE layer, every step</strong>: 60 layers means 120 all-to-alls per token.</p>
+<p>In vLLM it is <code>--enable-expert-parallel</code>, with EP size = TP × DP, plus <code>--all2all-backend</code> to pick the transport: <code>allgather_reducescatter</code> by default, <code>pplx</code> single-node, <code>deepep_high_throughput</code> for multi-node prefill, <code>deepep_low_latency</code> for multi-node decode. Attention layers stay data-parallel (TP=1) or tensor-parallel; only the expert layers switch to EP. The docs still label EP experimental — pin your version.</p>
+<h2>The measured arithmetic</h2>
+<p>One dispatch at batch 256 is 256 tokens × 8 experts × 7,168 hidden × 2 bytes = <strong>29.4 MB per layer</strong>. Dispatch plus combine across 60 layers is <strong>3.52 GB per decode step</strong> across the group, <strong>440 MB per rank</strong>. At batch 32 it is 55 MB per rank; at a 2,048-token prefill chunk, 3.5 GB per rank.</p>
+<p><img alt="All-to-all bytes" src="assets/moe_alltoall.png" /></p>
+<p>Whether 440 MB matters depends on the wire, same as yesterday. Reading the active weights (~36 GB including attention and shared experts, spread over 8 GPUs at ~3 TB/s each) takes about <strong>1.5 ms</strong> — that is the compute-side floor for the step. The all-to-all costs <strong>1.47 ms on NVLink (~300 GB/s effective)</strong>, roughly doubling the step. On <strong>50 GB/s RDMA it costs 8.8 ms — 6x the weight read</strong>. On PCIe-class links, 17.6 ms. This is why DeepEP exists, why EP groups are kept inside NVLink domains where possible, and why the low-latency backend is a decode-specific kernel rather than a generic collective: at small batch the all-to-all is latency-bound, not bandwidth-bound, and every one of the 120 collectives per step pays the fixed cost.</p>
+<p><img alt="Wire tax" src="assets/moe_wire.png" /></p>
+<p>Locality does not save you. With experts spread evenly, a token's chosen expert sits on its own GPU with probability 1/8, so <strong>87.5% of assignments are remote — 7 of every 8 experts per token</strong> cross the wire. There is no placement that fixes this for arbitrary routing; the router chooses by content, not by address.</p>
+<h2>Why it breaks: imbalance, then capacity</h2>
+<p>Routers are not uniform. In my simulation (Zipf-skewed expert popularity, top expert taking 3.3% of assignments vs 0.39% uniform), naive placement — experts 0–31 on rank 0, and so on — gives rank loads from 142 to <strong>709 assignments against a mean of 256: max/mean 2.77x</strong>. Every rank waits at the combine for the slowest one, so the step runs at 2.77x the balanced expert time and 7 GPUs idle part of every layer. vLLM's answer is EPLB, the expert-parallel load balancer: it rearranges (and can replicate) experts across ranks based on observed load. A greedy rearrangement in the same simulation — hottest expert to the least-loaded rank — lands at <strong>max/mean 1.08x</strong>. Placement, not hardware, was the 2.6x.</p>
+<p><img alt="Imbalance" src="assets/moe_imbalance.png" /></p>
+<p>The training-side answer is a capacity factor: cap each expert's tokens per batch and drop the overflow. Under the same skewed routing at large batch, capacity factor 1.0 drops <strong>23% of assignments</strong>; 1.5 still drops 13.8%; even 3.0 drops 5% while padding every expert buffer to 3x the mean. Serving systems mostly refuse to drop tokens — a dropped assignment is a silently worse answer — so inference pays the imbalance or the padding instead. Auxiliary load-balancing losses during training exist precisely to keep this simulation's skew from happening; when they fail, EPLB is the runtime patch.</p>
+<p><img alt="Capacity" src="assets/moe_capacity.png" /></p>
+<h2>Takeaways</h2>
+<ul>
+<li>MoE trades memory for network: <strong>676 GB of expert weights, 21.1B active per token</strong>, and <strong>440 MB of all-to-all per rank per step</strong> at batch 256 on the anchor model.</li>
+<li>On NVLink the routing tax roughly equals the weight-read time (1.47 ms vs ~1.5 ms); on 50 GB/s RDMA it is <strong>6x the compute floor</strong>. EP belongs inside the fast interconnect, and backend choice (<code>deepep_low_latency</code> vs <code>deepep_high_throughput</code>) is a prefill/decode decision, not a preference.</li>
+<li><strong>87.5% of expert assignments are remote at EP8</strong> by construction. You cannot place your way out; you can only balance.</li>
+<li>Imbalance is the silent multiplier: naive placement ran <strong>2.77x max/mean</strong> in simulation, greedy EPLB-style placement <strong>1.08x</strong>. Check rank loads before blaming the wire.</li>
+<li>Capacity-factor dropping is a training tool; at serving time the same skew costs you padding or waiting, not dropped tokens.</li>
+</ul>
+<p><em>GDE series, Lane E #30. Companion notebook: <code>vllm_moe_ep_measured.ipynb</code> — routing bytes, wire taxes, imbalance simulation, and weight arithmetic, all runnable. Honesty note: figures are stated-anchor arithmetic and simulation (256 experts, top-8, hidden 7,168, 60 layers, Zipf-0.5 routing skew), not GPU telemetry; flags, EP sizing, and backend names are from vLLM's current expert-parallel deployment docs.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/vllm_moe_ep_measured.ipynb">vllm_moe_ep_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

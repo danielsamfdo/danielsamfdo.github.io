@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 4, Part 9: Locking and Deadlocks: The 200-Updates-a-Second Row | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 4, Part 9: Locking and Deadlocks: The 200-Updates-a-Second Row</h1>
+<div class="meta">2026-12-18 &middot; System design (Season 4, Part 9 — locking & deadlocks, hot row 200/s @5ms, birthday 99.3%, deadlock 3.9% hot-set)</div>
+<article class="post">
+<p>Your database has 128 cores and a table with a million rows, and one row — the inventory count, the account balance, the "likes" counter — caps you at <strong>200 updates per second</strong>. Not 200,000. Two hundred. This part is about why: locks, the queues they create, and the deadlocks that arrive exactly when the hot set shrinks.</p>
+<h2>The ELI5 version</h2>
+<p>A lock is a promise: "I am changing this row; everyone else waits until I commit." Two-phase locking (2PL) is the classic protocol — acquire locks as you go, release them all at the end — and it guarantees serializable execution at the price of waiting. MVCC (Part 3) let readers skip the queue by reading old versions, but <strong>writers still queue behind writers</strong> on the same row. That queue has a hard speed limit set by one number: how long each transaction holds the lock.</p>
+<h2>The measured arithmetic</h2>
+<p>If a transaction holds a hot row's lock for 5 ms — a couple of statements, a network round trip inside the transaction, an ORM being chatty — the row sustains at most <strong>1,000/5 = 200 updates/sec</strong>, whether the machine has 8 cores or 128. Hold it 100 ms (one slow downstream call inside the transaction boundary, a classic) and you get <strong>10/sec</strong>. Hold it 1 ms and you get 1,000/sec. The lock hold time <em>is</em> the throughput; everything else is decoration.</p>
+<p><img alt="Hot row" src="assets/lock_hotrow.png" /></p>
+<p>"But our transactions touch random rows." Contention is a birthday problem, and birthdays arrive early. With 100 concurrent transactions each locking one row out of 100,000, the chance at least two collide is <strong>4.8%</strong>. At 1,000 concurrent transactions it is <strong>99.3%</strong> — collisions are not an edge case, they are the steady state. Even with a million rows, 1,000 concurrent transactions collide 39% of the time. And that assumes uniform access; real workloads are skewed, so the effective row count is the hot set, not the table size. Lock granularity trades against this directly: page-level locks (100 rows per page) turn a 1M-row table into 10,000 lockable units, and 100 concurrent transactions already collide 39% of the time — false contention on rows nobody else wanted. Row locks fix that and bill you elsewhere: at roughly 112 bytes per lock-manager entry, <strong>10M held row locks cost ~1.1 GB</strong> of memory, which is why lock escalation to table locks exists and why it surprises people mid-transaction.</p>
+<p><img alt="Birthday" src="assets/lock_birthday.png" /></p>
+<h2>Why it breaks: deadlocks and the serialized fraction</h2>
+<p>A deadlock is a cycle in the wait-for graph: A holds row 1 and wants row 2, B holds row 2 and wants row 1. In simulation (each transaction locks 2 rows in random order), deadlocks are genuinely rare at scale — <strong>0% at 100 transactions over 1,000 rows</strong> — and then they are not: shrink the hot set to 100 rows and the same 100 transactions deadlock <strong>3.9% of the time</strong>, roughly 1 in 26 batches. That is the shape of every production deadlock story: fine for months, then a sale, a viral post, a month-end job shrinks the effective hot set and the abort rate spikes. The fixes are structural, not tuning: <strong>lock rows in a consistent global order</strong> (a cycle then requires an order violation, so deadlocks become impossible by construction), keep transactions short, and make the application retry on deadlock aborts — the database picks a victim, and the victim's retry usually succeeds because the cycle is gone. Timestamp schemes (wait-die, wound-wait) prevent cycles by aborting early based on age; they trade deadlock aborts for prevention aborts, which is only a win if aborts are cheap and contention is high.</p>
+<p><img alt="Deadlock" src="assets/lock_deadlock.png" /></p>
+<p>Underneath all of it is Amdahl's law. If 5% of your workload is effectively serialized by lock waits, 128 cores buy you <strong>17.4x</strong>, not 128x. At 20% serialized — one hot row in a checkout flow — 128 cores buy <strong>4.8x</strong>, and going from 32 to 128 cores gains almost nothing (4.4x to 4.8x). This is why "add replicas" does not fix write contention (replicas serve reads; the primary still serializes the hot row) and why the real fixes are data-model changes: shard the counter (sum N sub-counters), append events instead of updating in place, or move the hot value out of the transactional path entirely.</p>
+<p><img alt="Amdahl" src="assets/lock_amdahl.png" /></p>
+<h2>Takeaways</h2>
+<ul>
+<li>One hot row's ceiling is <strong>1,000 / hold-time-ms updates per second</strong> — 200/sec at 5 ms, 10/sec at 100 ms. Shorten transactions before buying hardware; never call another service inside one.</li>
+<li>Contention is a birthday problem: <strong>1,000 concurrent transactions over 100k rows collide 99.3% of the time</strong>. Skew makes the hot set, not the table, the denominator.</li>
+<li>Deadlocks go from 0% to <strong>3.9%</strong> when the hot set shrinks 10x in simulation. Consistent lock ordering prevents them by construction; retries absorb the rest.</li>
+<li>Row locks cost memory (~<strong>1.1 GB per 10M locks</strong>); page locks cost false contention. Escalation is the database choosing for you, mid-flight.</li>
+<li>At 20% serialized, 128 cores ≈ 32 cores (4.8x vs 4.4x). Shard the counter or append events — replicas do not help writes.</li>
+</ul>
+<p><em>System Design, Plainly — Season 4: Inside the Database. Companion notebook: <code>locking_deadlocks_measured.ipynb</code> — hot-row ceilings, birthday collisions, deadlock simulation, and Amdahl curves, all runnable. Follow along on dev.to for Part 10, the season finale. Honesty note: figures are stated-model arithmetic and simulation (uniform/skewed access stated per chart), not a benchmark of any specific database.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/locking_deadlocks_measured.ipynb">locking_deadlocks_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
