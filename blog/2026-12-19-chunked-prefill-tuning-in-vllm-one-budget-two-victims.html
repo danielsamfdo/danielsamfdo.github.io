@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chunked Prefill Tuning in vLLM: One Budget, Two Victims | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>Chunked Prefill Tuning in vLLM: One Budget, Two Victims</h1>
+<div class="meta">2026-12-19 &middot; GDE #31 / chunked prefill tuning in vLLM (budget 512->8192 buys 1.6x prefill, ITL 12.7->166ms, seqs>=budget starves prefill, KV cap 149@2k)</div>
+<article class="post">
+<p>Two vLLM flags decide who suffers on your server. <code>--max-num-batched-tokens</code> is the per-step token budget: every decode token and every prefill chunk token in one forward pass must fit inside it. <code>--max-num-seqs</code> caps how many sequences run at once. Tune the first and you trade time-to-first-token (TTFT) for the newcomer against inter-token latency (ITL) for everyone already streaming. Tune the second wrong and the first stops mattering. Here is the frontier, measured in arithmetic.</p>
+<h2>The ELI5 version</h2>
+<p>Prefill reads your whole prompt at once — compute-bound, thousands of tokens in one pass. Decode writes one token per sequence per step — memory-bound, a weight-read with a token attached. Without chunked prefill, one 32k-token prompt monopolizes a step and every streaming user feels a freeze. Chunked prefill slices that prompt into budget-sized pieces and interleaves them with decode tokens: the scheduler fills the step with all pending decodes first (one token each), then spends the remaining budget on prefill chunks. The freeze becomes a tax. The budget sets the tax rate.</p>
+<p>vLLM's own tuning guidance says the same thing in prose: smaller <code>max_num_batched_tokens</code> gives better ITL, larger gives better TTFT, the historical default of 512 was picked for ITL, and values above 2,048 are recommended when throughput matters. What the docs do not give you is the shape of the trade. So let us compute it.</p>
+<h2>The measured arithmetic</h2>
+<p>Stated model, held constant through the post: an 8B-class model, decode-only step floor 5 ms (the weight read), prefill cost 0.02 ms per token, 128 sequences already decoding. Step time = 5 ms + (budget − 128) × 0.02 ms, because the 128 decode tokens are scheduled first and only the remainder is prefill.</p>
+<p>At budget 512, each step carries a 384-token chunk and takes <strong>12.7 ms</strong> — streaming users see ITL stretch 2.5x during the prefill, and prefill runs at <strong>30,284 tokens/sec</strong>, so a 32k prompt reaches first token in about <strong>1,057 ms</strong>. At budget 2,048, the chunk is 1,920 tokens, the step is <strong>43.4 ms (8.7x ITL)</strong>, prefill runs <strong>44,240 tokens/sec</strong>, TTFT falls to <strong>723 ms</strong>. At budget 8,192: step <strong>166 ms (33x ITL)</strong>, prefill <strong>48,497 tokens/sec</strong>, TTFT <strong>660 ms</strong>. At 16,384: step 330 ms, TTFT 650 ms.</p>
+<p><img alt="ITL vs budget" src="assets/chunk_itl.png" /></p>
+<p>Read those numbers as a frontier, not a menu. Going from 512 to 8,192 — a 16x budget increase — buys only <strong>1.6x prefill throughput</strong> (30k → 48k tokens/sec) and cuts TTFT by 38%, while the ITL stall grows <strong>13x</strong> (12.7 → 166 ms). The reason is the 5 ms floor: at small budgets the fixed decode cost is amortized over few prefill tokens, so throughput is floor-limited; once the chunk is large, per-token compute dominates and throughput saturates near 50,000 tokens/sec (1 / 0.02 ms) no matter what you set. Every budget doubling past ~2,048 mostly buys stall, not speed.</p>
+<p><img alt="Throughput saturates" src="assets/chunk_throughput.png" /></p>
+<p><img alt="The frontier" src="assets/chunk_frontier.png" /></p>
+<h2>Why it breaks: max_num_seqs eats the budget</h2>
+<p>Decode tokens are not free riders; they are charged against the same budget, first. At budget 2,048 with 32 decoders, 2,016 tokens remain for prefill. With 512 decoders, 1,536 remain and prefill throughput drops from 44,484 to 43,001 tokens/sec — mild. With 1,024 decoders, 1,024 remain. With <strong>2,048 decoders, zero remain</strong>: prefill starves completely until someone finishes, and TTFT for new arrivals is set by departure rate, not by your budget. <code>max_num_seqs</code> at or above <code>max_num_batched_tokens</code> is a configuration that looks like high concurrency and behaves like a closed door.</p>
+<p>The second cap is quieter: KV memory. At 128 KB of KV per token (32 layers, 8 KV heads, head dim 128, fp16), a sequence averaging 2,048 tokens holds <strong>268 MB</strong> of KV. A 40 GB KV pool fits <strong>149 such sequences</strong> — so <code>max_num_seqs=256</code> is unreachable at that average length, and raising it changes nothing except your expectations. At 512-token average it fits 596, and the seq cap binds first. Which cap binds is a workload question: measure your average sequence length, multiply, and only then set the flag.</p>
+<p><img alt="KV cap" src="assets/chunk_kv_cap.png" /></p>
+<p>Practical settings from the frontier: interactive chat with streaming SLOs, budget <strong>512–1,024</strong> (ITL stall 13–23 ms in this model, TTFT pays ~300 ms on long prompts). Mixed traffic, <strong>2,048–4,096</strong>. Throughput-first batch work where nobody watches tokens stream, <strong>8,192+</strong> — and accept that you are buying the last 10% of prefill throughput with 33x ITL stalls that no human should be watching. Set <code>max_num_seqs</code> below the budget, and below what your KV pool can actually hold at your average length.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>The budget is a tax dial: <strong>512 → 8,192 buys 1.6x prefill throughput and 38% TTFT, at 13x the ITL stall</strong> (12.7 → 166 ms) in the stated model. Past ~2,048, doublings mostly buy stall.</li>
+<li>Throughput saturates at the per-token compute rate (~50k tokens/sec here); the decode floor is why small budgets look inefficient and large ones stop helping.</li>
+<li>Decode tokens are charged first: <strong><code>max_num_seqs</code> ≥ budget starves prefill to zero.</strong> Keep the seq cap strictly below the budget.</li>
+<li>KV memory often binds before either flag: <strong>149 sequences at 2k average length in a 40 GB pool</strong>, whatever <code>max_num_seqs</code> says.</li>
+<li>Pick by who is watching: 512–1,024 for streamed chat, 2,048–4,096 mixed, 8,192+ only when ITL has no audience.</li>
+</ul>
+<p><em>GDE series, Lane E #31. Companion notebook: <code>vllm_chunked_prefill_measured.ipynb</code> — budget sweep, seq-cap starvation, and KV-cap arithmetic, all runnable. Honesty note: figures are stated-model arithmetic (8B-class, 5 ms decode floor, 0.02 ms/prefill token, 128 decoders), not GPU telemetry; flag semantics and the 512-default / &gt;2,048-for-throughput guidance are from vLLM's performance-tuning docs. Pin your vLLM version — defaults move between releases.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/vllm_chunked_prefill_measured.ipynb">vllm_chunked_prefill_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

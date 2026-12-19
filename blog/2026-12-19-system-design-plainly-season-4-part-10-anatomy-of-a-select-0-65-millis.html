@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 4, Part 10: Anatomy of a SELECT: 0.65 Milliseconds, Nine Parts Deep | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 4, Part 10: Anatomy of a SELECT: 0.65 Milliseconds, Nine Parts Deep</h1>
+<div class="meta">2026-12-19 &middot; System design (Season 4, Part 10 finale — anatomy of a SELECT, 0.65ms warm 77% network, crossover 0.31%, volcano 150ms/1M)</div>
+<article class="post">
+<p>Season finale. Nine parts took the database apart — LSM trees, the write-ahead log, MVCC, the buffer pool, B+ trees, columnar storage, joins, vectorized execution, locking. This part puts it back together and follows one query through all of it: <code>SELECT name FROM customers WHERE id = 42</code>, on a 1M-row table. Warm, it takes about <strong>0.65 ms</strong>, and the database is barely a quarter of that.</p>
+<h2>The ELI5 version</h2>
+<p>Your SQL text is not executed; it is translated, priced, and then pulled. The <strong>parser</strong> turns characters into a tree, knowing grammar and nothing else — it cannot tell you whether <code>customers</code> exists. The <strong>analyzer/rewriter</strong> checks names against the catalog and expands views. The <strong>planner</strong> (Part 7) prices every way to fetch the row in made-up cost units and keeps the cheapest. The <strong>executor</strong> runs that plan as a tree of iterators: the top node asks for a row, the index scan asks the B+ tree (Part 5), the tree hands back a page address, the buffer pool (Part 4) serves the page from memory, MVCC (Part 3) checks the row version is visible to your snapshot, and one row travels back up. A second <code>next()</code> returns nothing, and the query is over.</p>
+<h2>The measured arithmetic</h2>
+<p>Stated-model budget for the warm point query: parse <strong>0.02 ms</strong>, plan <strong>0.08 ms</strong>, execute <strong>0.05 ms</strong> (three buffer-pool hits: B+ tree root, leaf, heap page), network round trip <strong>0.50 ms</strong>. Total <strong>0.65 ms</strong>, of which the network is <strong>77%</strong>. This is why "the database is slow" is so often wrong at point-query scale: you could delete the database's entire contribution and the query would still take half a millisecond. It is also why connection pooling and batching beat micro-tuning — they attack the 77%.</p>
+<p><img alt="Anatomy" src="assets/select_anatomy.png" /></p>
+<p>Cold changes the story less than people expect, and seq scans change it completely. Cold, the same three pages come from SSD at ~0.08 ms each: total <strong>0.89 ms</strong>, only 37% worse. But if the planner picks a sequential scan — 1M rows at ~80 rows per 8 KB page is <strong>12,500 pages, 102 MB</strong>, read at 3 GB/sec — execution alone is <strong>34 ms</strong>, 52x the whole warm query. The planner's job is to never let that happen for a one-row lookup, and its arithmetic is simple: an index scan costs roughly 4 units per row fetched (random page access), a seq scan costs 12,500 units total. They cross at <strong>3,125 rows — 0.31% selectivity</strong>. Below that, index; above it, the "slow" seq scan is genuinely cheaper, which is why your index gets ignored on broad queries and why that is correct.</p>
+<p><img alt="Crossover" src="assets/select_crossover.png" /></p>
+<p><img alt="Cold warm seq" src="assets/select_cold_warm.png" /></p>
+<p>Two overheads hide inside the executor. The classic Volcano iterator model calls <code>next()</code> per row per node: 1M rows through 3 nodes at 50 ns a call is <strong>150 ms of pure function-call overhead</strong> before any real work — the tax Part 8's vectorized execution pays 489 times instead of 3M, by moving 2,048 rows per call. And planning itself is <strong>12.3%</strong> of our 0.65 ms query; run the same statement 1,000 times as a prepared statement and planning amortizes to 0.00008 ms per execution. For tiny queries, the ceremony around the work rivals the work.</p>
+<p><img alt="Volcano" src="assets/select_volcano.png" /></p>
+<h2>Why it breaks: every part, one failure each</h2>
+<p>The season in one paragraph of failure modes. The WAL (Part 2) is why a crash mid-write loses nothing committed — and why fsync, not your INSERT, sets commit latency. MVCC (Part 3) is why readers never wait — and why dead row versions bloat tables until vacuum reclaims them. The buffer pool (Part 4) is why the second run is fast — and why a 99% hit ratio can still mean your working set does not fit. The B+ tree (Part 5) is why 1M rows take three page reads — and why random keys fill pages to 69% instead of 95%. Columnar storage (Part 6) reads 0.05% of the table for analytics — and is the wrong shape for point updates. The optimizer (Part 7) picks the plan — on statistics that can be wrong by 1,980x. Vectorized execution (Part 8) removes per-row overhead — for scan-heavy work, not point lookups. Locking (Part 9) serializes writers on a hot row at 200 updates/sec — no matter how many cores you bought. And LSM trees (Part 1) trade read amplification for write speed, which is the whole storage-engine argument in one sentence.</p>
+<p>That is the real lesson of the season: a database is not one clever trick. It is nine bargains stacked, each buying one workload's speed with another's, and the planner standing on top deciding, per query, which bargain to spend.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>A warm point query is <strong>0.65 ms, 77% network</strong>. Attack round trips (pooling, batching, prepared statements) before micro-tuning the database.</li>
+<li>Cold costs 37% more (0.89 ms); the wrong plan costs 52x (34 ms seq scan). <strong>Plan choice dominates cache state</strong> at this scale.</li>
+<li>Index vs seq scan crosses at <strong>0.31% selectivity</strong> in the stated model — an ignored index on a broad query is the planner being right.</li>
+<li>Per-row iterator overhead is <strong>150 ms per 1M rows</strong> through 3 nodes; vectorized batches pay it 489 times. Planning is 12.3% of a tiny query until you prepare it.</li>
+<li>Nine parts, nine bargains: every database feature is a trade, and the bill always arrives in a different workload than the one that benefited.</li>
+</ul>
+<p><em>System Design, Plainly — Season 4: Inside the Database, finale. Companion notebook: <code>anatomy_of_select_measured.ipynb</code> — query budget, crossover arithmetic, and overhead math, all runnable. Follow along on dev.to — Season 5 starts tomorrow. Honesty note: figures are stated-model arithmetic (1M rows, 80 rows/page, 3 GB/sec seq read, 0.08 ms SSD read), not a benchmark of any specific database; stage names follow the PostgreSQL pipeline.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/anatomy_of_select_measured.ipynb">anatomy_of_select_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
