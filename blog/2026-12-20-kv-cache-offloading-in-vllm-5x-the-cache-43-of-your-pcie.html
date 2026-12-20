@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KV Cache Offloading in vLLM: 5x the Cache, 43% of Your PCIe | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>KV Cache Offloading in vLLM: 5x the Cache, 43% of Your PCIe</h1>
+<div class="meta">2026-12-20 &middot; GDE #32 / KV cache offloading in vLLM (5x CPU tier, load 172ms vs recompute 655ms @32k, breakeven 6.55GB/s, reuse 35.5%->3.6%, unique tax 43% PCIe)</div>
+<article class="post">
+<p>Your GPU KV pool is the smallest, fastest cache you own — and for repeated long prefixes, it is also the one that evicts your best work first. KV cache offloading extends that pool into CPU RAM: completed prefix blocks are copied to pinned host memory, and a later request with the same prefix loads them back instead of re-running prefill. Done right, it is a 5x bigger cache. Done on the wrong workload, it is a tax on every request that never repeats. Here is the arithmetic that decides which one you get.</p>
+<h2>The ELI5 version</h2>
+<p>Prefix caching (the Dec 15 post) keeps computed KV blocks on the GPU so a repeated system prompt or document skips prefill. The catch is capacity: at <strong>128 KB of KV per token</strong> (32 layers, 8 KV heads, head dim 128, fp16 — an 8B-class GQA model), a 40 GB GPU KV pool holds <strong>305,176 tokens</strong>, which is <strong>9.3 documents of 32k tokens each</strong>. The tenth document evicts the first. Offloading adds a second tier underneath: <code>--kv-offloading-size &lt;GiB&gt;</code> with <code>--kv-offloading-backend native</code> (or <code>lmcache</code>) copies finished prompt blocks to CPU RAM as they are produced — by default only prompt blocks, not decode blocks — and promotes them back on a hit. A 200 GB CPU tier holds <strong>1,525,879 tokens, 46.6 of those documents, exactly 5x the GPU pool</strong>. Even a modest 32 GiB tier holds 262,144 tokens, nearly a second GPU pool.</p>
+<p>Two warnings before the numbers. First, <code>--cpu-offload-gb</code> is a different flag: it offloads model <em>weights</em> to CPU, not KV. Setting it and expecting a bigger prefix cache is the classic afternoon-killer. Second, offloading without prefix caching buys nothing — there are no reusable blocks to spill. The lookup order is: GPU hit, use it; GPU miss but CPU hit, copy back; both miss, compute.</p>
+<p><img alt="Tiers" src="assets/offload_tiers.png" /></p>
+<h2>The measured arithmetic</h2>
+<p>Capacity is only worth buying if loading beats recomputing. A 32k-token prompt is <strong>4.29 GB of KV</strong>. Recomputing it at 0.02 ms per prefill token takes <strong>655 ms</strong>. Loading it from CPU at a practical 25 GB/s PCIe rate takes <strong>172 ms</strong> — 3.8x faster. At 12.6 GB/s (a rate actually measured restoring blocks on a small laptop GPU in a published vLLM 0.31 test, where an evicted prefix came back in 35.1 ms instead of 77.3 ms recomputed), the load is <strong>341 ms</strong>, still roughly 2x faster. The break-even is exact: 128 KB per token divided by 0.02 ms per token is <strong>6.55 GB/s</strong>. Above that bandwidth, loading wins; below it — a saturated link, a slow tier, a filesystem backend having a bad day — you should have just recomputed.</p>
+<p><img alt="Load vs recompute" src="assets/offload_load_vs_recompute.png" /></p>
+<p>But loading is only half the bill. Every offloaded block was also <em>stored</em>: GPU-to-CPU, another 4.29 GB for our 32k prompt, another 172 ms of PCIe traffic. vLLM overlaps those copies with compute via async DMA, so the store is partly hidden — how much decides whether offloading pays at all. If the store were fully exposed, a prefix would need to return more than <strong>35.5%</strong> of the time for the expected saving (655 − 172 = 483 ms per hit) to cover the 172 ms store. At 90% hidden, the break-even reuse probability falls to <strong>3.6%</strong>. At 99% hidden, <strong>0.4%</strong> — almost any repeat justifies it. The whole feature lives in that overlap assumption, which is why you measure <code>vllm:kv_offload_load_bytes_total</code> and store/load time on your own hardware instead of trusting anyone's blog post, including this one.</p>
+<p><img alt="Break-even reuse" src="assets/offload_breakeven.png" /></p>
+<h2>Why it breaks: unique prompts pay rent</h2>
+<p>Offloading's failure mode is a workload with no repeats. If every prompt is unique — fresh documents, one-off questions, no shared system prompt — nothing ever hits in the CPU tier, but every prompt block is still copied down. At 10 requests/sec with 8k unique prompts, that is <strong>10.7 GB/s of store traffic, 43% of a 25 GB/s PCIe budget</strong>, spent archiving work nobody will reuse, competing with the loads and transfers that do matter. At 20 req/s it is 86%. The mitigations exist for exactly this: <code>store_threshold</code> (only offload a block after it has been looked up N times, so one-offs never enter the tier), LRU or ARC eviction so the tier keeps the prefixes that actually return, and per-request <code>max_load_tokens</code> caps. Turn the threshold on before you blame the feature.</p>
+<p>The workload that wins is the mirror image: multi-turn chat where the conversation prefix grows and returns every turn, agents re-reading the same tool definitions and documents, RAG over a fixed corpus. There, reuse probability is near 100%, the working set (dozens of 32k prefixes) exceeds the GPU pool but fits the CPU tier, and every hit converts 655 ms of prefill into a 172 ms load. That is the honest pitch: not "more cache," but "your repeated prefixes stop paying full prefill just because nine other documents showed up."</p>
+<p><img alt="Unique tax" src="assets/offload_unique_tax.png" /></p>
+<p>Practical settings: size the CPU tier from your repeated working set, not from free RAM — tokens × 128 KB, using your model's real KV footprint. Enable prefix caching first and confirm GPU hit rate; offloading rescues evicted hits, it does not create reuse. Set a store threshold if any traffic is one-off. Watch load bytes and load time: if your effective load bandwidth is under ~6.5 GB/s for this model class, recompute was cheaper and the tier is decoration.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>At 128 KB/token, a 40 GB GPU pool holds <strong>305k tokens (9.3 × 32k docs)</strong>; a 200 GB CPU tier holds <strong>1.53M tokens — 5x</strong> — and 32 GiB nearly doubles the pool.</li>
+<li>Loading a 32k prefix costs <strong>172 ms at 25 GB/s vs 655 ms recomputed</strong>; break-even bandwidth is <strong>6.55 GB/s</strong>. Below it, recompute wins.</li>
+<li>The store copy decides profitability: break-even reuse is <strong>35.5%</strong> if fully exposed, <strong>3.6%</strong> at 90% overlap-hidden. Measure your overlap; do not assume it.</li>
+<li>Unique prompts make offloading a pure tax: <strong>10.7 GB/s (43% of PCIe)</strong> at 10 req/s × 8k. Use <code>store_threshold</code> so one-offs never enter the tier.</li>
+<li><code>--cpu-offload-gb</code> offloads weights, not KV. KV offloading is <code>--kv-offloading-size</code> plus a backend, and it needs prefix caching on.</li>
+</ul>
+<p><em>GDE series, Lane E #32. Companion notebook: <code>vllm_kv_offload_measured.ipynb</code> — capacity, load-vs-recompute, break-even reuse, and the unique-prompt tax, all runnable. Honesty note: figures are stated-model arithmetic (128 KB/token, 0.02 ms/prefill token, 25 GB/s practical PCIe), not GPU telemetry; flag names, prompt-only default, and overlap behavior are from vLLM's KV-offloading docs, and the 12.6 GB/s / 35.1 ms-vs-77.3 ms datapoint is a published small-GPU measurement on vLLM 0.31. Pin your vLLM version — offloading APIs move between releases.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/vllm_kv_offload_measured.ipynb">vllm_kv_offload_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

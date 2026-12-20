@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 5, Part 1: Idempotency Keys: Retrying Without Double-Charging | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 5, Part 1: Idempotency Keys: Retrying Without Double-Charging</h1>
+<div class="meta">2026-12-20 &middot; System design (Season 5, Part 1 — idempotency keys, 10k dup/day @1%, UUID collision, retention 5GB/day)</div>
+<article class="post">
+<p>Season 5: APIs &amp; the Request Path. Season 4 took the database apart; this season follows a request from the client to the commit and back. Part 1 is the failure every payment API is built around: the charge succeeded, the response died on the wire, and the client has to decide whether to retry. Guess wrong one way and the customer is double-charged. Guess wrong the other way and the order silently never happened. The idempotency key is how you stop guessing.</p>
+<h2>The ELI5 version</h2>
+<p>A network call can fail three ways: it never reached the server, it failed midway, or it <strong>succeeded and the response was lost</strong>. The first two are safe to retry. The third is indistinguishable from them — that is the whole problem. An idempotency key gives the operation a stable identity that survives retries: the client generates a unique key (a UUID) once per <em>logical</em> operation, sends it in the <code>Idempotency-Key</code> header on every attempt, and the server promises that any number of requests with that key have the effect of one. First request: claim the key, do the work, store the response next to the key. Retry after completion: return the stored response, do no work. Retry while the first is still running: reject with 409 and let the client wait. Same key, different body: that is a client bug, reject with 422 instead of guessing. This is the design Stripe documented in 2017 and the IETF has been standardising since; GET, PUT, and DELETE are already idempotent by HTTP semantics, so keys exist for POST and PATCH — the verbs that create and charge.</p>
+<h2>The measured arithmetic</h2>
+<p>How much does this matter? It scales with your ambiguous-failure rate — responses lost after success. At 1M charges/day, a 0.1% ambiguous rate with naive retries manufactures <strong>1,000 duplicate charges a day</strong>. At 1%, <strong>10,000 duplicates — $500,000/day at a $50 average charge</strong>, refunded at best, chargebacked at worst. At 5% (a bad deploy, a flaky region), 50,000. Note the asymmetry: retries themselves are nearly free (expected attempts per operation at 1% failure is 1.01), so "just retry" is correct advice for availability and catastrophic advice for correctness — unless the retry carries the key. Exactly-once <em>delivery</em> is impossible; exactly-once <em>effect</em> is at-least-once delivery plus an atomic dedup record. That sentence is the entire pattern.</p>
+<p><img alt="Duplicates" src="assets/idem_duplicates.png" /></p>
+<p>Two numbers decide the implementation details. First, key size: a 64-bit random key sounds unique until the birthday bound arrives — at 1 billion keys issued, collision probability is <strong>2.7%</strong>, and a collision means one customer's retry replays another customer's response. A UUID's 122 random bits keep the same probability under 10^-15. That is why every spec says UUID, not "random number." Second, retention: keys are storage. At 10M operations/day and ~500 bytes per record (key, body fingerprint, stored response), you write <strong>5 GB/day</strong> of idempotency records. Stripe expires keys after 24 hours, bounding that at 5 GB; keep them 30 days and it is <strong>150 GB</strong>; 90 days, 450 GB. Retention must cover your longest realistic retry horizon — webhook senders retry for days, so webhook dedup records live longer than API keys — and every extra day is a storage line item, not a free safety margin.</p>
+<p><img alt="Collision" src="assets/idem_collision.png" /></p>
+<p><img alt="Retention" src="assets/idem_retention.png" /></p>
+<h2>Why it breaks: the race and the split commit</h2>
+<p>The naive implementation — check if key exists, then do the work, then save the key — has a race window exactly where it hurts: two concurrent retries both pass the existence check before either saves, and both charge. The fix is to claim the key <em>atomically before doing any work</em>, using a unique constraint as the lock: insert the key row first; whoever's insert succeeds owns the operation, whoever gets a uniqueness violation is a retry and must wait or replay. Three states per key — in progress, completed, failed — cover the concurrent case that a boolean cannot.</p>
+<p><img alt="States" src="assets/idem_states.png" /></p>
+<p>The subtler break is the split commit. Record the key without the effect and a crash loses the charge while the retry replays "success." Record the effect without the key and the retry repeats it. The only correct shape is <strong>the idempotency record and the side effect committing in one database transaction</strong> — which is also why idempotency gets hard exactly when the side effect leaves your database (a third-party charge, an email, a webhook). For those, the pattern composes: record intent transactionally, execute externally with the downstream system's own idempotency key, reconcile. And scope the lookup by account as well as key, so a guessed key can never replay someone else's stored response. Interview version: anyone can say "use an idempotency key." The senior answer is atomic claim, body fingerprint, same-transaction commit, retention sized to the retry horizon.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>The dangerous failure is <strong>success with a lost response</strong>. At 1M charges/day and 1% ambiguous failures, naive retries make <strong>10,000 duplicates/day — $500k/day at $50 average</strong>.</li>
+<li>Exactly-once effect = at-least-once delivery + atomic dedup. Claim the key with a unique insert <em>before</em> the work; replay the stored response on retry; 409 while in progress; 422 on body mismatch.</li>
+<li><strong>64-bit keys collide at 2.7% by 1B issued</strong>; UUIDs (122 bits) stay under 10^-15. Key size is a correctness choice.</li>
+<li>Retention is a bill: <strong>5 GB/day at 10M ops/day</strong> — 24h (Stripe's window) is 5 GB, 30 days is 150 GB. Size it to the retry horizon, not to anxiety.</li>
+<li>Key record and side effect must <strong>commit in one transaction</strong>; split commits lose or duplicate exactly under crash, which is when you needed the pattern.</li>
+</ul>
+<p><em>System Design, Plainly — Season 5: APIs &amp; the Request Path, Part 1. Companion notebook: <code>idempotency_keys_measured.ipynb</code> — duplicate arithmetic, birthday collisions, retention storage, and a toy dedup store, all runnable. Follow along on dev.to for Part 2. Honesty note: duplicate/storage figures are stated-model arithmetic (1M–10M ops/day, $50 average, 500 B/record); semantics follow Stripe's published idempotency design and the IETF Idempotency-Key draft (still a draft, not an RFC, as of late 2026).</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/idempotency_keys_measured.ipynb">idempotency_keys_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
