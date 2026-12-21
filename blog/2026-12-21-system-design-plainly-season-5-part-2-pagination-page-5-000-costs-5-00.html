@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 5, Part 2: Pagination: Page 5,000 Costs 5,001x Page 1 | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 5, Part 2: Pagination: Page 5,000 Costs 5,001x Page 1</h1>
+<div class="meta">2026-12-21 &middot; System design (Season 5, Part 2 — pagination OFFSET vs cursor, Shopify 424x, quadratic walk 5B vs 1M, drift duplicates)</div>
+<article class="post">
+<p>Season 5: APIs &amp; the Request Path. Part 1 was the retry that double-charges; Part 2 is the list endpoint that gets slower every time someone scrolls. Pagination looks like a UI detail. It is actually a database-cost decision and a correctness decision wearing a <code>?page=3</code> costume — and the two standard designs differ by a measured 424x at depth.</p>
+<h2>The ELI5 version</h2>
+<p>No API returns a million rows at once, so clients ask for pages. There are two ways to say where a page starts. <strong>OFFSET pagination</strong> counts: <code>LIMIT 20 OFFSET 100000</code> means "skip 100,000 rows, give me the next 20." <strong>Cursor (keyset) pagination</strong> remembers: the server returns an opaque token encoding the sort key of the last row you saw, and the next request asks for rows <em>after that row</em> — <code>WHERE (created_at, id) &lt; (?, ?)</code> with a composite index doing a direct seek. Counting is easy to build and lets users jump to page 40. Remembering is fast at any depth and stable while data moves. Everything below is those two sentences, quantified.</p>
+<h2>The measured arithmetic</h2>
+<p>OFFSET does not skip work; it does the work and throws it away. To return 20 rows at offset 100,000, the database produces 100,020 rows in order and discards 100,000 — <strong>5,001x the rows returned</strong>. At offset 1,000,000 it is 50,001x. Shopify measured this on a 14-million-product test shop: <strong>2,221.60 ms at offset 100,000 versus 5.24 ms seeking by last ID — a 424x gap</strong> — and offsets of 1,000,000 and above consistently timed out. Page 1 costs the same under both designs, which is why OFFSET survives code review and dies in production: the cost curve is invisible until someone (or some scraper) walks deep.</p>
+<p><img alt="Offset cost" src="assets/page_offset_cost.png" /></p>
+<p><img alt="Shopify" src="assets/page_shopify.png" /></p>
+<p>Walking a whole table makes it quadratic. Exporting 1M rows in pages of 100 — 10,000 pages — reads <strong>5.0 billion rows under OFFSET</strong> (each page re-reads everything before it) versus <strong>1M rows under a cursor: 5,000x</strong>. Any sync, export, or backfill job built on OFFSET is a self-inflicted denial-of-service with a progress bar. Cursor cost per page is one index descent plus <code>limit + 1</code> rows (the extra row answers "is there a next page?" without a <code>COUNT(*)</code>), whether it is page 2 or page 50,000.</p>
+<p><img alt="Walk" src="assets/page_walk.png" /></p>
+<h2>Why it breaks: the list moves while you read it</h2>
+<p>The deeper problem is correctness. An offset is a position in a list that shifts. If new items land at the top between page 1 and page 2, everything moves down and page 2 repeats items from page 1; deletions cause the mirror bug, silently skipping items. The arithmetic is unforgiving: with a 20-item page and 10 seconds between fetches, just <strong>1 insert/second at the top puts 10 duplicates on page 2</strong>, and <strong>2/second makes page 2 entirely repeats</strong>. A cursor anchors to a row's sort-key value, not a slot, so inserts above the anchor never disturb the walk — no duplicates, no skips.</p>
+<p><img alt="Drift" src="assets/page_drift.png" /></p>
+<p>Two implementation details decide whether your cursor actually works. First, the sort must be a <strong>total order</strong>: <code>created_at</code> alone has ties (a thousand rows can share a second), and a cursor holding only the timestamp skips the tied rows at the boundary. Append the primary key as tie-breaker — <code>(created_at, id)</code> — and index the pair in the same order. Second, accept what cursors give up: no jumping to page 40, and no cheap exact totals (<code>COUNT(*)</code> over a filtered set is its own scan; Stripe returns <code>has_more</code>, GitLab stops sending totals above 10,000 records). OFFSET keeps exactly two legitimate homes: small bounded lists, and admin UIs where page jumps are a real feature and depth is capped. Interview version: anyone can say "use cursor pagination." The senior answer is the 424x, the quadratic walk, the drift duplicates, the tie-breaker, and <code>has_more</code> instead of a count.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>OFFSET reads and discards every skipped row: 20 returned at offset 100,000 means <strong>100,020 read — 5,001x waste</strong>; Shopify measured <strong>2,222 ms vs 5.24 ms (424x)</strong>, with 1M offsets timing out.</li>
+<li>Walking a table with OFFSET is quadratic: <strong>5.0B rows vs 1M</strong> for a 1M-row export in pages of 100.</li>
+<li>OFFSET drifts under writes: <strong>1 insert/s</strong> with 10 s between pages duplicates half of page 2; cursors anchor to a row and never drift.</li>
+<li>Cursors need a total order — <code>(created_at, id)</code> plus a matching composite index — or ties get skipped at boundaries.</li>
+<li>Give up page jumps and exact totals deliberately: <code>limit + 1</code> for <code>has_more</code>, capped or estimated counts.</li>
+</ul>
+<p><em>System Design, Plainly — Season 5: APIs &amp; the Request Path, Part 2. Companion notebook: <code>pagination_cursor_measured.ipynb</code> — the 424x recompute, quadratic-walk arithmetic, drift duplicates, and a toy keyset walk, all runnable. Follow along on dev.to for Part 3. Honesty note: the 2,221.60 ms / 5.24 ms figures are Shopify's published measurements on a 14M-product test shop; rows-read and drift figures are stated-model arithmetic.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/pagination_cursor_measured.ipynb">pagination_cursor_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

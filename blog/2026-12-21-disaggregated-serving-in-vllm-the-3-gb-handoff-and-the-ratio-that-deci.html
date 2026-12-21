@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Disaggregated Serving in vLLM: The 3 GB Handoff and the Ratio That Decides | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>Disaggregated Serving in vLLM: The 3 GB Handoff and the Ratio That Decides</h1>
+<div class="meta">2026-12-21 &middot; GDE #33 / disaggregated serving in vLLM production (KV handoff 1.05GB@8k, transfer 13%/52%/210% of prefill by link, P:D ratio 0.09-11.4, 1P1D strands decoder 70%)</div>
+<article class="post">
+<p>Splitting prefill and decode onto separate GPU pools is vLLM's flagship production topology — and the easiest one to deploy at a loss. The split itself is simple. What decides whether it pays is three numbers most launch posts skip: how many gigabytes cross the wire per request, what fraction of prefill that transfer eats, and the prefill-to-decode GPU ratio your actual input/output mix demands. Get the ratio wrong and you have not removed interference; you have stranded GPUs.</p>
+<h2>The ELI5 version</h2>
+<p>Prefill reads the whole prompt in one compute-bound pass and sets time-to-first-token. Decode emits one token per step, is memory-bandwidth-bound, and sets inter-token latency. On one GPU they fight: a long prefill stalls everyone's next token (chunked prefill, Dec 19, is the compromise). Disaggregation ends the fight by giving each phase its own pool. The only thing that crosses between them is the KV cache — the attention state for every prompt token — moved by a KV connector (NIXL is the common one; LMCache, Mooncake and others exist) usually over RDMA, orchestrated by a proxy that sends the request to a prefiller first, then hands the block locations to a decoder. vLLM's own disaggregated-serving guide (for v0.31+) reports p99 inter-token latency holding between 25 and 52 ms in its P/D setup where the collocated setup spikes — that tail-latency isolation is the product you are buying.</p>
+<h2>The measured arithmetic</h2>
+<p>The handoff is not a pointer; it is bulk data. At 128 KB of KV per token (8B-class GQA model, fp16), a 2k prompt hands over <strong>0.26 GB</strong>, an 8k prompt <strong>1.05 GB</strong>, a 32k prompt <strong>4.19 GB</strong>. Scale up and it grows: a 70B model at 320 KiB/token turns a 10k prompt into <strong>3.28 GB</strong>, which is <strong>66 ms at a 400 Gb/s line rate before any overhead</strong> — all of it landing on TTFT.</p>
+<p><img alt="Handoff" src="assets/disagg_handoff.png" /></p>
+<p>Whether that hurts depends entirely on the link. Our 8k prompt takes 160 ms to prefill (0.02 ms/token). Moving its 1.05 GB costs <strong>21 ms on 400 Gb/s (13% of prefill)</strong>, <strong>84 ms on 100 Gb/s (52%)</strong>, and <strong>336 ms on 25 Gb/s — 2.1x the prefill itself</strong>. Below roughly 100 Gb/s effective, the transfer is no longer a tax on the split; it is the bottleneck, and collocated chunked prefill wins. This is why disaggregation is a datacenter-network feature, not a software flag: same code, opposite verdict, decided by your fabric.</p>
+<p><img alt="Transfer" src="assets/disagg_transfer.png" /></p>
+<p>The second number is the ratio. Prefill GPU-time per request is prompt tokens × 0.02 ms. Decode GPU-time, amortized over a batch of 32 at 7 ms/step, is output tokens × 0.22 ms. Divide and the required prefill GPUs per decode GPU swings wildly with workload shape: <strong>0.09</strong> for 2k-in/2k-out chat (one prefiller feeds eleven decoders), <strong>0.37</strong> for 4k/1k, <strong>1.43</strong> for 8k/512 RAG-style, <strong>11.4</strong> for 32k/256 document QA. There is no universal 1P1D. Deploy 1P1D on the 8k/512 workload and prefill is the bottleneck while the decoder runs at <strong>70% utilization</strong> — 15% of your fleet idle by construction. Deploy it on 32k/256 and the decoder starves almost entirely.</p>
+<p><img alt="Ratio" src="assets/disagg_ratio.png" /></p>
+<p><img alt="Budget" src="assets/disagg_budget.png" /></p>
+<h2>Why it breaks: stranded capacity and the proxy</h2>
+<p>Three production failure modes follow from the arithmetic. First, <strong>ratio drift</strong>: the ratio is a function of your traffic mix, and mixes move — a prompt-template change that doubles input length doubles prefill demand overnight, and a fixed P:D fleet cannot rebalance without restarting pools. Size from measured prompt/output histograms, keep headroom on the side your product is growing toward, and re-derive the ratio monthly. Second, <strong>partial failure is asymmetric</strong>: lose a decoder and its in-flight requests lose their KV — there is no checkpoint to resume from, so the proxy must re-prefill on another pair, paying full TTFT again. Lose a prefiller and decoders drain and idle. Retries are recomputes, priced accordingly. Third, <strong>the proxy is now on the critical path</strong>: it choreographs two hops, carries <code>kv_transfer_params</code> between them, and its routing decides cache locality. A naive round-robin proxy throws away prefix-cache hits on the prefill side; prefix-aware routing (tomorrow's post) exists precisely because the proxy got smart or the cache got wasted.</p>
+<p>When does the split lose outright? Small scale (one or two GPUs — chunked prefill gets most of the tail benefit with none of the machinery), slow interconnect (under ~100 Gb/s effective for long prompts), and short-prompt/short-output traffic where interference was never the problem. When does it win? Long prompts mixed with latency-sensitive decode, a fast fabric, and enough GPUs that a 1.43:1 ratio can actually be provisioned as 3P2D instead of rounded to 1P1D.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>The KV handoff is bulk: <strong>1.05 GB for an 8k prompt</strong> on an 8B-class model, <strong>3.28 GB for 10k on a 70B</strong> — 66 ms at 400 Gb/s before overhead, all on TTFT.</li>
+<li>Transfer vs prefill decides viability: <strong>13% of prefill at 400 Gb/s, 52% at 100, 210% at 25</strong>. Slow fabric, no split.</li>
+<li>The P:D ratio is workload arithmetic, not a constant: <strong>0.09 to 11.4</strong> across plausible mixes. 1P1D on an 8k/512 workload strands the decoder at 70%.</li>
+<li>Failure is asymmetric and retries are recomputes; the proxy's routing decides whether prefix caching survives the split.</li>
+<li>Chunked prefill is the right answer at small scale; disaggregation pays when prompts are long, decode tails matter, and the fabric is fast.</li>
+</ul>
+<p><em>GDE series, Lane E #33. Companion notebook: <code>vllm_disagg_serving_measured.ipynb</code> — handoff sizes, transfer-vs-prefill, P:D ratios, and 1P1D stranding, all runnable. Honesty note: figures are stated-model arithmetic (128 KB/token, 0.02 ms/prefill token, 7 ms decode step at batch 32), not GPU telemetry; topology, connector options, and the 25–52 ms p99 ITL range are from vLLM's disaggregated-serving guide for v0.31+. Pin your vLLM version — connector APIs move between releases.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/vllm_disagg_serving_measured.ipynb">vllm_disagg_serving_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
