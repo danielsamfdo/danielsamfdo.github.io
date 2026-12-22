@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prefix-Aware Routing in vLLM: Round-Robin Throws Away 87.5% of Your Cache | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>Prefix-Aware Routing in vLLM: Round-Robin Throws Away 87.5% of Your Cache</h1>
+<div class="meta">2026-12-22 &middot; GDE #34 / prefix-aware routing in vLLM (cold 87.5%@8 replicas, sim hit 39.8%->89.3%, recompute 5.6x less, loadaware imbalance -48% for -0.5pp hit)</div>
+<article class="post">
+<p>GDE lane, post #34. Yesterday was the prefill/decode split inside a fleet; today is the decision in front of the fleet — which replica gets the request. It sounds like plumbing. Measured, it is the cheapest capacity you will ever buy: in simulation, prefix-aware routing cuts recomputed prefill tokens 5.6x, and the published load-aware variant halves load imbalance for half a point of cache hit rate.</p>
+<h2>The ELI5 version</h2>
+<p>Every vLLM replica keeps a prefix cache: if a request starts with tokens the replica has already processed — a long system prompt, a RAG document, a chat history — it reuses that KV and skips most of prefill. But the cache is per-replica, and a plain round-robin load balancer does not know which replica holds what. With 8 replicas, the next turn of a conversation has a 7-in-8 chance — <strong>87.5%</strong> — of landing on a replica that has never seen its prefix. Scale to 32 replicas and it is <strong>96.9%</strong>. Scaling out, the standard fix for latency, makes the cache hit rate collapse toward zero. Prefix-aware routing fixes the assignment instead of the fleet: hash the prompt's prefix blocks, look up which replica already holds them, and send the request there.</p>
+<p><img alt="Cold landing" src="assets/route_cold.png" /></p>
+<p>The cost of a cold landing is prefill, and prefill is not small. At a representative 15k prefill tokens/second, a 2,048-token shared prefix costs <strong>137 ms</strong> to recompute, an 8k prefix <strong>546 ms</strong>, a 16k agent context <strong>1.09 seconds</strong> — paid on every turn, on top of decode, while the replica that already did this work sits one hop away.</p>
+<h2>The measured arithmetic</h2>
+<p>I simulated the fleet: 8 replicas, each caching its 16 most recent prefixes, 20,000 requests drawn from 128 shared 2,048-token prefixes with Zipf popularity (s = 0.9, so the top prefix is 14.7% of traffic and the top 8 are 43.3% — the RAG-and-chat shape). Round-robin hits the prefix cache <strong>39.8%</strong> of the time and recomputes <strong>24.7M prefix tokens</strong>. Prefix-aware routing — send each request to a replica already holding its prefix, least-loaded replica otherwise — hits <strong>89.3%</strong> and recomputes <strong>4.4M tokens: 5.6x less prefill work</strong> from the same eight GPUs. The price is balance: request counts spread to a busiest/idlest ratio of <strong>1.37x</strong> instead of round-robin's perfect 1.00x. That trade — locality versus balance — is the entire design problem, and everything below is about pricing it.</p>
+<p><img alt="Hit rate" src="assets/route_hitrate.png" /></p>
+<p><img alt="Recompute" src="assets/route_recompute.png" /></p>
+<p>Published measurements point the same way, larger. A June 2026 EKS benchmark (Qwen2.5-7B, eight A10G replicas, 9,000 prompts sharing 150 long prefixes) reported cache hit rate going <strong>11% → 93%</strong> and mean TTFT from ~19 seconds to under one second when a Kubernetes Service round-robin was swapped for a prefix-cache-aware router — same model, same GPUs. Google reports TTFT improvements up to <strong>96%</strong> at peak load on prefix-heavy workloads with GKE's managed inference gateway. Treat those as reported, workload-dependent numbers, not guarantees; the direction and rough magnitude match the simulation because the mechanism is arithmetic, not tuning.</p>
+<h2>Why it breaks: the hot prefix</h2>
+<p>Pure cache affinity has a failure mode, and it is the Zipf head. If one prefix is 14.7% of traffic and only one replica holds it, affinity routing sends 14.7% of all requests to that replica while its peers idle — the hot instance queues, TTFT for exactly your most popular workload explodes, and you have rebuilt the hotspot the load balancer existed to prevent. The vLLM Production Stack's answer, merged as PR #1035, is load-aware routing: score every endpoint as <code>matched_tokens / prompt_tokens − beta × relative_load</code>, where relative load is measured against the fleet mean. Both terms are dimensionless, so one beta is the same policy at any scale; beta = 0.5 means a replica running at twice the fleet-average load is docked half a full cache hit. In the notebook's worked example, a warm replica at 3x mean load (score 0.0) correctly loses to a cold-but-idle one (0.25) — recomputing 137 ms of prefill beats queueing behind a saturated engine.</p>
+<p><img alt="Load aware" src="assets/route_loadaware.png" /></p>
+<p>The PR's measured results (2× A10, Qwen2.5-3B, Zipf prefixes, 16 req/s, 20 paired seeds): load imbalance <strong>2.358 → 1.249, a 48.1% reduction</strong> (p &lt; 0.0001, reproduced two days later at −49.4%), prefix-cache hit rate <strong>91.2% → 90.7%</strong> — half a point of locality buys half the imbalance — and requests missing a 150 ms TTFT objective down <strong>19.0%</strong>. The beta = 0 ablation shows no effect, confirming the load term is the whole mechanism. Honest caveat from the same report: client TTFT p95 did not reach significance (−2.7%, p = 0.12) because that fleet never queued; placement only removes queueing delay that exists.</p>
+<h2>How to run it</h2>
+<p>In the Production Stack, KV-cache-aware routing uses the LMCache controller to track which instance holds which prefix; load-aware is the same deployment with <code>routerSpec.routingLogic=loadaware</code> and a <code>--loadaware-beta</code> knob. The llm-d / Gateway API Inference Extension route does the same job with an endpoint picker scoring prefix affinity against KV utilization. Either way the checklist is: enable prefix caching on every replica, feed the router cache state (events, not polling, on the hot path), score affinity against live load rather than affinity alone, and watch <code>vllm:num_requests_waiting</code> per replica — if one replica queues while others idle, your beta is too small; if hit rate falls with no queueing anywhere, it is too large.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>Round-robin is cache-blind: with 8 replicas the next turn lands cold <strong>87.5%</strong> of the time, 96.9% at 32 — scaling out destroys the prefix cache.</li>
+<li>A cold landing costs full prefill: <strong>137 ms</strong> for a 2k prefix, <strong>1.09 s</strong> for 16k, every turn.</li>
+<li>Simulated 8-replica Zipf fleet: prefix-aware routing lifts hit rate <strong>39.8% → 89.3%</strong> and cuts recomputed prefill <strong>5.6x</strong> (24.7M → 4.4M tokens), at 1.37x load imbalance.</li>
+<li>Affinity alone hotspots on popular prefixes; load-aware scoring (<code>matched/prompt − beta × relative_load</code>) measured <strong>−48% imbalance for −0.5pp hit rate</strong> in production-stack PR #1035.</li>
+<li>Tune beta against queueing, not hit rate: placement only pays when a queue exists to avoid.</li>
+</ul>
+<p><em>GDE lane #34. Companion notebook: <code>vllm_prefix_routing_measured.ipynb</code> — cold-landing arithmetic, the Zipf fleet simulation, and the load-aware score, all runnable. Honesty note: hit-rate/recompute figures are my stated-model simulation (seed 42); imbalance/hit-rate deltas are the published PR #1035 measurements on 2× A10; the 11% → 93% and 96% figures are reported third-party benchmarks on prefix-heavy workloads, not controlled A/Bs I ran.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/vllm_prefix_routing_measured.ipynb">vllm_prefix_routing_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

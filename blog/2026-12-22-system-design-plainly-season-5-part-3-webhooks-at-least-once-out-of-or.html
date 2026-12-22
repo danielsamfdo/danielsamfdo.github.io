@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 5, Part 3: Webhooks: At-Least-Once, Out of Order, On a 10-Second Clock | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 5, Part 3: Webhooks: At-Least-Once, Out of Order, On a 10-Second Clock</h1>
+<div class="meta">2026-12-22 &middot; System design (Season 5, Part 3 — webhooks at-least-once, deadlines 3-15s, retry windows 0h-3d, jitter herd 60x, inversion 45%@100ms)</div>
+<article class="post">
+<p>Season 5: APIs &amp; the Request Path. Part 1 was the retry that double-charges, Part 2 the list that slows as you scroll. Part 3 flips direction: webhooks, where the server calls you. Every property that makes them useful — push instead of polling — comes with a contract most receivers learn in production: delivery is at-least-once, ordering is not guaranteed, and your handler has seconds, not minutes, to answer.</p>
+<h2>The ELI5 version</h2>
+<p>A webhook is an HTTP POST the sender makes to your URL when something happens: <code>invoice.paid</code>, <code>push</code>, <code>order.shipped</code>. The sender treats your response as an acknowledgement — any 2xx means delivered; a timeout, 4xx, 5xx, or (for Stripe) even a redirect means not delivered, and the sender's retry policy takes over. That single rule generates the whole design. Because a lost acknowledgement is indistinguishable from a lost delivery, senders retry, so you will receive duplicates: delivery is <strong>at-least-once</strong>, never exactly-once. Because retries and parallel delivery race, events arrive <strong>out of order</strong> — Stripe's own docs warn <code>invoice.paid</code> can precede <code>invoice.created</code>. And because the sender is holding a connection open, your ack has a deadline: <strong>Slack 3 seconds, Shopify 5, GitHub 10, Svix 15</strong>. The receiver contract that survives all three: verify the signature, store the event, return 2xx immediately, process from a queue, dedupe by event ID.</p>
+<p><img alt="Timeouts" src="assets/hook_timeouts.png" /></p>
+<h2>The measured arithmetic</h2>
+<p>The deadline is where naive handlers die. Model handler latency as lognormal with a 200 ms median: the chance of blowing even Slack's 3-second deadline is 0.34%. Now let the handler do real work inline — a database write, a downstream API call — and the median drifts to 2 seconds: <strong>34.3% of deliveries exceed 3 seconds, 18.0% exceed Shopify's 5, 5.4% exceed GitHub's 10</strong>. Every one of those is a delivery the sender marks failed and retries, while your handler may well have succeeded — manufacturing duplicates at exactly the rate your handler is slow. Ack-fast-and-queue is not hygiene; it is what keeps the duplicate rate near the network's floor instead of your p95's. Even at that floor it is not zero: acknowledgements lost on just 0.5% of 1M events/day is <strong>5,000 duplicate deliveries a day</strong> your dedupe store has to absorb — which is why the event ID, identical across retries, is the load-bearing field, and why Part 1's idempotency pattern reappears here wearing a different hat.</p>
+<p>Retry windows differ by more than an order of magnitude across senders, and your recovery planning has to match the sender you actually have: <strong>GitHub retries automatically zero times</strong> (redeliver manually or via API), Shopify up to 8 attempts over <strong>4 hours</strong> then removes the subscription, Svix's published schedule (immediate, 5s, 5m, 30m, 2h, 5h, 10h, 10h) spans <strong>27.6 hours</strong>, and Stripe retries in live mode for up to <strong>3 days</strong> with exponential backoff. A receiver outage longer than your sender's window is not a delay; it is data loss you must reconcile by fetching state from the API. Design rule: webhooks are notifications, not the source of truth — the event tells you to go look, and a periodic reconciliation sweep catches whatever the window dropped.</p>
+<p><img alt="Retry windows" src="assets/hook_retry.png" /></p>
+<h2>Why it breaks: herds, ordering, and forged events</h2>
+<p>Retries without jitter synchronize. If 10,000 deliveries fail during your outage and every sender retries on the same deterministic schedule, recovery begins with a <strong>10,000-requests-in-one-second spike</strong> aimed at the service that just came back — often enough to knock it over again. Full jitter (retry delay uniform in [0, backoff]) spreads the same 10,000 over the 60-second window at ~<strong>167/second average, a 60x lower peak</strong>. Senders mostly do this for you; receivers who build their own outbound webhooks must do it themselves, with per-endpoint queues so one dead endpoint cannot head-of-line block everyone else's events.</p>
+<p><img alt="Herd" src="assets/hook_herd.png" /></p>
+<p>Ordering is the quieter trap. With a 1-second mean delivery delay, two events generated 100 ms apart arrive inverted <strong>45.2%</strong> of the time; even a full second apart, 18.4%. Any handler that applies events as state transitions in arrival order — <code>created</code> then <code>paid</code> then <code>refunded</code> — will eventually apply them backwards. The fixes are boring and total: carry a version or timestamp and ignore stale events, or treat the webhook as a hint and fetch the object's current state from the API before acting.</p>
+<p><img alt="Ordering" src="assets/hook_ordering.png" /></p>
+<p>Finally, the endpoint is public, so anyone who finds the URL can POST a forged <code>payment.succeeded</code>. The converged defence is HMAC-SHA256 over the <strong>raw request body</strong> with a per-endpoint secret (<code>Stripe-Signature</code>, <code>X-Hub-Signature-256</code>), compared in constant time, with the timestamp signed into the payload and rejected outside a tolerance — Stripe's libraries default to <strong>5 minutes</strong> — so a captured request cannot be replayed forever. Verify before parsing: re-serializing JSON changes key order and whitespace, and the signature will never match bytes you manufactured. The notebook includes a working toy receiver: forged signature 400, first delivery 200, duplicate 200 with no work done.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>Webhook delivery is <strong>at-least-once and unordered</strong> by design; duplicates and inversions are normal traffic, not incidents.</li>
+<li>Ack deadlines are 3–15 seconds (Slack 3, Shopify 5, GitHub 10, Svix 15); a 2-second-median inline handler blows GitHub's deadline <strong>5.4%</strong> of the time and manufactures its own duplicates. Verify, store, ack, queue.</li>
+<li>Retry windows span <strong>0 hours (GitHub) to 3 days (Stripe)</strong>; outages past the window are data loss — reconcile against the API, treat events as hints.</li>
+<li>No-jitter retries turn recovery into a <strong>10,000/s spike</strong>; full jitter cuts the peak ~60x. Per-endpoint queues contain dead receivers.</li>
+<li>Events 100 ms apart invert <strong>45%</strong> of the time — version-check or fetch current state, never apply in arrival order.</li>
+<li>HMAC over the raw body, constant-time compare, 5-minute timestamp tolerance, dedupe by event ID: the whole receiver contract in one line.</li>
+</ul>
+<p><em>System Design, Plainly — Season 5: APIs &amp; the Request Path, Part 3. Companion notebook: <code>webhooks_measured.ipynb</code> — deadline exceedance, retry schedules, herd and inversion arithmetic, and a toy HMAC receiver, all runnable. Follow along on dev.to for Part 4. Honesty note: deadlines and retry schedules are the providers' published policies as of late 2026 (they change; check current docs); exceedance, herd, and inversion figures are stated-model arithmetic from the notebook.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/webhooks_measured.ipynb">webhooks_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
