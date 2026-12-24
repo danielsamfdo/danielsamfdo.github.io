@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vLLM in Production: Scale at 70%, Because 90% Is Already 9x the Wait | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>vLLM in Production: Scale at 70%, Because 90% Is Already 9x the Wait</h1>
+<div class="meta">2026-12-24 &middot; GDE #36 finale / vLLM in production metrics autoscaling SLOs (queue wait 2.3x@70% 9x@90%, cold-start backlog 1200, headroom +43% replicas@70%)</div>
+<article class="post">
+<p>GDE lane, post #36 — the finale of the 36-post lineup. The previous 35 posts tuned the engine. This one keeps it alive under traffic. The single most expensive mistake in LLM serving is autoscaling on the wrong signal, too late: by the time a replica looks "busy" in the way a web server looks busy, queue wait is already <strong>9x service time</strong>, and the new replica you just requested is minutes of model loading away from helping.</p>
+<h2>The ELI5 version</h2>
+<p>A vLLM replica is not a web server. A web request holds a worker for milliseconds; an LLM request holds a slot in the batch for seconds, and its KV cache grows the whole time. So the usual autoscaling signals lie. Host CPU sits nearly idle while the GPU drowns. GPU utilization reads ~100% whenever <em>anything</em> is running, because continuous batching launches a forward pass every scheduler step — it tells you the engine is on, not how loaded it is. The signals that actually track load live inside the engine, on vLLM's Prometheus <code>/metrics</code> endpoint: <code>vllm:num_requests_running</code>, <code>vllm:num_requests_waiting</code>, <code>vllm:kv_cache_usage_perc</code>, <code>vllm:num_preemptions</code>, and the histograms <code>vllm:time_to_first_token_seconds</code>, <code>vllm:inter_token_latency_seconds</code>, and <code>vllm:request_queue_time_seconds</code>. Scale on those. (Metric names shift across versions — the KV gauge was <code>gpu_cache_usage_perc</code> before v0.9.2 and is <code>kv_cache_usage_perc</code> now. Grep your own <code>/metrics</code> before writing a single query.)</p>
+<h2>The queue cliff: why the trigger is 70%, not 90%</h2>
+<p>Queueing theory's oldest result is the one that runs your SLO. For a server at utilization ρ, mean queue wait scales as ρ/(1−ρ) times service time: <strong>1.0x at 50%, 2.3x at 70%, 4.0x at 80%, 9.0x at 90%, 19x at 95%</strong>. The curve is not a slope, it is a wall with a rounded corner, and the corner is around 70–80%. A trigger set at 90% "to save money" is a trigger that fires after latency has already gone 9x — and that is the <em>mean</em>; the p95 your SLO measures is worse. This is why production guidance converges on scaling when running requests reach roughly <strong>70% of <code>max_num_seqs</code></strong>, or KV cache usage crosses roughly <strong>60–80%</strong>: you are buying headroom against a nonlinear cliff, not wasting 30% of a GPU.</p>
+<p><img alt="Queue cliff" src="assets/prod_queue_cliff.png" /></p>
+<p>Headroom is not free, and the honest number belongs in the post: demand that needs 4 replicas at 100% needs <strong>5.7 at a 70% trigger (+43%)</strong> and 8.0 at 50% (+100%). That is the real price of the SLO, and it is why the trigger is a business decision with a queueing curve attached — 70% is where the wait multiplier (2.3x) and the replica multiplier (1.43x) are both still sane. Past 80% you save a few percent of replicas and pay multiples in wait.</p>
+<p><img alt="Headroom cost" src="assets/prod_headroom_cost.png" /></p>
+<h2>Leading vs lagging signals</h2>
+<p>Not all engine metrics warn at the same time. <code>kv_cache_usage_perc</code> moves first: long contexts fill the block pool before the batch looks full, and when it saturates vLLM preempts running sequences — recomputing or swapping their KV — which is a latency cliff, not a slope. <code>num_requests_running / max_num_seqs</code> is next, but it saturates at whichever cap binds first, and with long contexts that is KV, not sequence count: a replica can be memory-full at 40 running requests with <code>max_num_seqs</code> set to 256. <code>num_requests_waiting</code> is unambiguous — requests are queueing, you are short — but it is zero until you are already saturated, so it confirms rather than predicts. TTFT and queue-time p95 are what users feel, which makes them perfect SLOs and poor triggers: by the time they move, the queue exists. Preemptions above zero mean you already fell off the cliff. The working hierarchy: <strong>scale on KV usage and running ratio (leading), backstop on waiting, alert on TTFT p95 and preemptions (lagging)</strong>. Wire it through KEDA or a Prometheus adapter — stock HPA cannot read vLLM's metrics, and CPU-based HPA on a GPU pod is scaling on a signal that never moves.</p>
+<p><img alt="Signals" src="assets/prod_signals.png" /></p>
+<h2>Why it breaks: cold start eats the reaction</h2>
+<p>Even a perfect trigger reacts into a hole. A new replica must pull an image, load weights (16 GB for an 8B model in FP16, 140 GB at 70B), capture CUDA graphs, and warm up — minutes, not seconds, and that is before node provisioning if the cluster needs a new GPU node. Run the arithmetic on a traffic step: demand jumps from 8 to 12 req/s against 4 replicas sustaining 2 req/s each, new replicas ready in 5 minutes. The 4 req/s deficit queues <strong>1,200 requests</strong> before help arrives. Then the second trap: if you scale to <em>exactly</em> demand (12 req/s of capacity), the queue never drains — capacity equals arrivals, backlog is permanent, and every request waits behind 1,200 others until traffic dips on its own. Scale <em>past</em> demand (14 req/s) and the same backlog clears in 10 minutes. Autoscalers that target a utilization percentage handle this correctly by construction; hand-rolled "add one replica when waiting &gt; 0" loops do not. The corollaries: keep a minimum replica count above zero (scale-to-zero plus a 5-minute cold start is an outage with extra steps, and a 0-replica deployment emits no metrics to scale on), stabilize scale-down over many minutes so a dip does not strand you reloading weights into the next peak, and pre-warm on schedule if your traffic has a daily shape — a cron that adds replicas at 08:45 beats any reactive trigger at 09:00.</p>
+<p><img alt="Cold start" src="assets/prod_cold_start.png" /></p>
+<p>Finally, define the SLO in user units and budget it. "TTFT p95 under 2 s, inter-token latency p95 under 100 ms" is an SLO; "GPU under 90%" is a superstition. A 99.9% monthly target is a <strong>43.2-minute</strong> error budget; 99.95% is 21.6 minutes — one bad cold-start cascade can spend a month of it, which is exactly the argument for the 70% trigger and the warm minimum, stated in minutes instead of vibes. Little's law ties it together for capacity planning: concurrency = arrival rate × latency, so 50 req/s at 20 s mean latency is <strong>1,000 requests in flight</strong> — size <code>max_num_seqs</code>, KV capacity, and replica count against that number, not against requests per second alone.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>CPU and GPU utilization are the wrong autoscaling signals for vLLM. Scale on engine metrics: <code>kv_cache_usage_perc</code> and <code>num_requests_running / max_num_seqs</code> lead; <code>num_requests_waiting</code> confirms; TTFT p95 and preemptions alert. Verify metric names on your own <code>/metrics</code> — they change across versions.</li>
+<li>Queue wait scales as ρ/(1−ρ): <strong>2.3x at 70% utilization, 9x at 90%, 19x at 95%</strong>. A 90% trigger fires after the SLO is gone.</li>
+<li>Headroom costs replicas: a 70% trigger needs <strong>43% more replicas</strong> than running at 100% for the same demand. That is the price of the cliff, stated plainly.</li>
+<li>Cold start is minutes of weight loading. A 4 req/s deficit for 5 minutes queues <strong>1,200 requests</strong>; scaling to exactly demand never drains them — scale past demand, keep a warm minimum, stabilize scale-down, pre-warm on schedule.</li>
+<li>State SLOs in TTFT/inter-token latency, budget them in minutes (99.9% = 43.2 min/month), and size concurrency with Little's law: rate × latency, not rate alone.</li>
+</ul>
+<p><em>GDE lane #36, closing the 36-post lineup. Companion notebook: <code>vllm_production_measured.ipynb</code> — queue-wait multipliers, cold-start backlog simulation, headroom replica math, and error budgets, all runnable. Honesty note: metric names and roles follow vLLM's production-metrics documentation and current autoscaling practice (KEDA/Prometheus adapter, ~70% running / 60–80% KV triggers); queue, backlog, and replica figures are stated-model arithmetic from the notebook, not measurements of a specific deployment. No Meta content per standing exclusion.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/vllm_production_measured.ipynb">vllm_production_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

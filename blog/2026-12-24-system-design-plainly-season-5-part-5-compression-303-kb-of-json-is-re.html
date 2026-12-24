@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 5, Part 5: Compression: 303 KB of JSON Is Really 28 KB | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 5, Part 5: Compression: 303 KB of JSON Is Really 28 KB</h1>
+<div class="meta">2026-12-24 &middot; System design (Season 5, Part 5 — HTTP compression, 303KB->28KB Brotli4 measured, gzip6->9 +4.6%, egress 60->8.5MB/s)</div>
+<article class="post">
+<p>Season 5: APIs &amp; the Request Path. Part 4 made unchanged responses cost 200 bytes. Part 5 makes <em>changed</em> responses cost a tenth of their size. JSON is mostly repetition — the same field names, the same enum values, the same timestamp shape, thousands of times — and repetition is exactly what compression eats. Measured on a 2,000-order API response: <strong>303 KB raw, 31 KB with gzip 6, 28 KB with Brotli 4</strong>. If your API ships uncompressed JSON, you are paying 10x egress and 10x transfer time for bytes that carry almost no information.</p>
+<h2>The ELI5 version</h2>
+<p>The client advertises what it can decode — <code>Accept-Encoding: gzip, br, zstd</code> — the server picks one, compresses the body, and labels it <code>Content-Encoding: br</code>. The client decompresses transparently; application code never sees it. Under the hood all three algorithms do the same two tricks: replace repeated strings with short back-references ("same as 40 bytes ago, length 12"), then Huffman- or entropy-code what remains so common symbols cost fewer bits. JSON's repeated keys are a gift to both steps. The differences are in the details: gzip (DEFLATE) has a 32 KB window and universal support; Brotli has a much larger window plus a built-in dictionary of common web text, so it wins on ratio; zstd uses larger windows and a faster entropy coder, so it wins on speed at a similar ratio. Decompression is cheap for all three — hundreds of MB/s per core — so the cost that matters is server-side compression CPU, paid per response.</p>
+<p><img alt="Sizes" src="assets/comp_sizes.png" /></p>
+<h2>The measured arithmetic</h2>
+<p>Our notebook's 2,000-order payload (303 KB of typical order JSON): gzip 1 gives 42.6 KB (7.1x), <strong>gzip 6 gives 31.1 KB (9.7x)</strong>, gzip 9 gives 29.7 KB (10.2x), <strong>Brotli 4 gives 27.9 KB (10.9x)</strong>, Brotli 6 gives 24.5 KB (12.4x), Brotli 11 gives 15.8 KB (19.2x). Two lessons hide in that table. First, the algorithm choice matters less than turning it on: the jump from raw to gzip 6 is 9.7x; everything after that is fighting over the last 10–40%. Second, levels have a knee. Gzip 6→9 buys only <strong>4.6% fewer bytes</strong> for roughly 3.5x the CPU in our run. Brotli 11 is the trap: 19.2x instead of 10.9x, but ~750 ms of CPU for this one response versus ~7 ms at quality 4 — over 100x the cost, and it is the <em>default</em> quality in several libraries, designed for compressing a file once at build time, not a response per request. Published benchmarks on less repetitive JSON tell the same story at lower ratios: a 37 KB article-list response compresses to 6.8 KB with gzip 6 (5.5x), 5.2 KB with Brotli 4 (7.1x), 4.1 KB with Brotli 11 (9.1x) — and Brotli 11 there costs 8.2 ms against Brotli 4's 0.23 ms. Dynamic responses: Brotli 4–6 or zstd 3 where supported, gzip 6 as the universal fallback. Static assets: precompress once at maximum level and serve the file.</p>
+<p><img alt="Levels" src="assets/comp_levels.png" /></p>
+<p>What the saving is worth depends on where the bottleneck is. Egress: an API at 500 req/s returning 120 KB ships <strong>60 MB/s raw; at gzip-6 ratios that is 10.9 MB/s, at Brotli-4 ratios 8.5 MB/s</strong> — the difference between saturating a link and not noticing it, and on metered cloud egress, a direct bill cut. Latency: transfer time is bytes over bandwidth, so 303 KB vs 28 KB is <strong>2,424 ms vs 224 ms on a 1 Mbps link, 242 vs 22 ms at 10 Mbps, 24 vs 2 ms at 100 Mbps</strong>. Compression is a mobile-network feature first and a cost feature second; on a fast datacenter link the same saving is single-digit milliseconds and may not cover the CPU. And below roughly <strong>1 KB, skip it</strong>: framing and headers eat the gain — a 22-byte JSON object gzips to 42 bytes, larger than it started. Every serious middleware has a threshold option; set it near 1 KB and compress only text-like content types. Already-compressed bodies (JPEG, PNG, video, zip) gain nothing and burn CPU proving it.</p>
+<p><img alt="Egress" src="assets/comp_egress.png" /></p>
+<p><img alt="Transfer" src="assets/comp_transfer.png" /></p>
+<h2>Why it breaks: caches, secrets, and double compression</h2>
+<p>Three failure modes, all seen in production. First, <strong>cache poisoning by encoding</strong>: if a shared cache stores the Brotli variant and serves it to a client that only accepts gzip, that client gets garbage. The fix is one header — <code>Vary: Accept-Encoding</code> — so caches key variants separately; it is also the header everyone forgets, because the bug only appears for the minority client after the majority has warmed the cache. Second, <strong>compression oracles</strong>: if a response mixes a secret (a CSRF token) with attacker-controlled reflected input, compressed size leaks how much of the guess matched the secret — the BREACH attack. The modern mitigations are masking per-response tokens and not reflecting input alongside secrets; the blunt one is disabling compression on authenticated pages that reflect input. Know which of your endpoints that describes. Third, <strong>paying twice</strong>: compressing at the app server <em>and</em> the reverse proxy <em>and</em> the CDN wastes CPU at each layer for zero additional bytes, and compressing on the request thread of an event-loop server (Node's synchronous zlib in a handler is the classic) stalls every other request behind one response's CPU — measured worst-case ping latency during Brotli-11 compression runs to seconds. Compress once, at the edge or in a thread pool, at a level chosen for dynamic traffic. The interview version of this part is one sentence: compression trades spare CPU for scarce bandwidth at roughly 10x on JSON, the knee is gzip 6 / Brotli 4 / zstd 3, and the failure modes are cache variants and secret-length oracles, not the algorithm.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>JSON compresses brutally well because it repeats itself: <strong>303 KB → 31 KB gzip 6 (9.7x) → 28 KB Brotli 4 (10.9x)</strong> measured; less repetitive payloads still get 5–7x. Turning it on matters more than which algorithm.</li>
+<li>Levels have a knee: gzip 6→9 saves <strong>4.6%</strong> more bytes; Brotli 11 saves ~43% over Brotli 4 at <strong>~100x the CPU</strong> and is a build-time setting that several libraries default to. Dynamic: Brotli 4–6 / zstd 3 / gzip 6. Static: precompress at max.</li>
+<li>At 500 req/s × 120 KB, egress falls <strong>60 → 8.5 MB/s</strong>; on a 10 Mbps link, transfer falls <strong>242 → 22 ms</strong>. Below ~1 KB, skip compression — framing eats the gain. Never compress already-compressed media.</li>
+<li>Ship <code>Vary: Accept-Encoding</code> or your cache will serve Brotli to gzip-only clients.</li>
+<li>Compressed size leaks secret similarity (BREACH): mask tokens, don't reflect input next to secrets, or disable compression on those endpoints. Compress once, off the request thread.</li>
+</ul>
+<p><em>System Design, Plainly — Season 5: APIs &amp; the Request Path, Part 5. Companion notebook: <code>http_compression_measured.ipynb</code> — the 2,000-order payload, gzip/Brotli size and timing table, egress and transfer arithmetic, all runnable. Follow along on dev.to for Part 6. Honesty note: 303 KB payload figures are measured in the notebook on synthetic order JSON (sizes deterministic, timings machine-dependent); 37 KB article-list ratios and CPU times are from a published benchmark on server hardware. No Meta content per standing exclusion.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/http_compression_measured.ipynb">http_compression_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
