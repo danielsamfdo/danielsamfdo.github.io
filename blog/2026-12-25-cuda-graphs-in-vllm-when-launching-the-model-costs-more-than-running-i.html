@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CUDA Graphs in vLLM: When Launching the Model Costs More Than Running It | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>CUDA Graphs in vLLM: When Launching the Model Costs More Than Running It</h1>
+<div class="meta">2026-12-25 &middot; GDE #37 extension / CUDA graphs in vLLM (660 launches=3.3ms CPU vs 2.7ms GPU 8B FP8, 1B 2.55x, piecewise 65 launches, padding 8.4% avg)</div>
+<article class="post">
+<p>The 36-post GDE lineup ended yesterday with vLLM in production. This is post 37, because one setting kept showing up in every profile and never got its own post: CUDA graphs. Here is the uncomfortable version. A decode step for an 8B model is roughly <strong>660 tiny GPU kernels</strong>. At ~5 microseconds of CPU time to launch each one from Python, that is <strong>3.3 ms of launching</strong> — against <strong>2.7 ms of actual GPU work</strong> for the FP8 weights at batch 1. Your GPU is not slow. It is waiting for instructions. CUDA graphs fix this by recording the whole sequence once and replaying it with a single launch, and the arithmetic says exactly when that matters and when it buys nothing.</p>
+<h2>The ELI5 version</h2>
+<p>A GPU does not run a model by itself. The CPU tells it, kernel by kernel — a norm here, a matmul there, an activation, a residual add — what to do next. Each instruction costs a few microseconds of Python, framework bookkeeping, and driver work before the GPU even starts. NVIDIA measured the extreme case on a V100 years ago: a kernel that runs in <strong>2.9 µs</strong> cost <strong>9.6 µs</strong> to launch and synchronise. The GPU spent most of its time idle, waiting. A CUDA graph is a recording: capture the sequence of kernels once, with their shapes and memory addresses, then replay the entire recording with one call. The catch is rigidity — same operations, same shapes, same addresses every replay; only the <em>contents</em> of the buffers may change. That fits decode perfectly, because a decode step's shape is described by one number: how many tokens are in the batch.</p>
+<p><img alt="Launch cost" src="assets/cudagraph_launch.png" /></p>
+<h2>The measured arithmetic</h2>
+<p>Our notebook models a decode step as 20 kernels per layer plus embedding and sampling, 5 µs per launch, GPU time floored by reading all weights from HBM at 3 TB/s (batch-1 decode is memory-bound). Four configurations:</p>
+<ul>
+<li><strong>1B bf16</strong> (16 layers): 340 kernels, <strong>1.70 ms CPU vs 0.67 ms GPU</strong>. Eager mode is <strong>2.55x</strong> slower than the graph floor. Launching <em>is</em> the workload.</li>
+<li><strong>8B FP8</strong> (32 layers): 660 kernels, <strong>3.30 ms CPU vs 2.67 ms GPU</strong> — a <strong>1.24x</strong> eager penalty.</li>
+<li><strong>8B bf16</strong>: same 660 kernels, but 16 GB of weights take 5.33 ms to read. The launches hide behind the arithmetic; penalty <strong>1.00x</strong>.</li>
+<li><strong>70B FP8</strong> (80 layers): 1,620 kernels, 8.10 ms of launching against 23.33 ms of GPU work. Penalty <strong>1.00x</strong>.</li>
+</ul>
+<p><img alt="Step floor" src="assets/cudagraph_step_floor.png" /></p>
+<p>Two patterns matter. First, <strong>quantization creates the launch bottleneck</strong>: halving the weights from bf16 to FP8 halves GPU time and does nothing to launch cost, so the CPU share of the step goes from 62% to effectively 100% of the floor. Every optimization that makes kernels faster — FP8, smaller models, fused ops — pushes you toward launch-bound. Second, <strong>batch size rescues eager mode</strong>: launch count is fixed per step, GPU time grows with batch. For 8B FP8 the eager penalty is 1.23x at batch 1, 1.16x at batch 8, and gone by batch 32 (GPU 3.40 ms &gt; CPU 3.30 ms). Graphs are a small-batch, small-model, low-latency feature. At batch 256 they are decoration.</p>
+<p><img alt="Batch" src="assets/cudagraph_batch.png" /></p>
+<h2>Piecewise, full, and why vLLM defaults to both</h2>
+<p>Attention is the awkward guest: its behaviour depends on each request's sequence length, so many attention backends cannot be captured into a graph. vLLM's answer since V1 is <strong>piecewise graphs</strong> — capture everything <em>between</em> attention calls, run attention eagerly in the gaps. For a 32-layer model that turns 660 launches into <strong>65</strong> (a graph, an attention call, a graph, …), which at 5 µs each is 0.33 ms — already below the GPU floor in every configuration above. <strong>Full graphs</strong> capture attention too and reduce the step to literally one launch, but they need a backend that supports capture and a uniform decode batch (every request contributing one token, or 1+k with speculative decoding). The current default, <code>cudagraph_mode=FULL_AND_PIECEWISE</code>, captures both kinds and picks per batch: full graph for uniform decode, piecewise for prefill and mixed batches. The other modes exist for a reason: <code>FULL_DECODE_ONLY</code> for decode instances in a prefill/decode-disaggregated setup (skip piecewise capture, save the memory), <code>NONE</code> for debugging, because a captured graph is opaque when something goes wrong. This is not theoretical: in November 2026 the llm-d project reported that switching one deployment from <code>FULL_DECODE_ONLY</code> to <code>FULL_AND_PIECEWISE</code> raised average per-request decode speed by <strong>28%</strong> — one 15-minute proof-of-concept run per setting, so treat it as a signal, not a benchmark.</p>
+<h2>Why it breaks: padding, memory, and startup</h2>
+<p>Graphs are captured per batch size, so an odd batch pads up to the next captured size. With a typical capture ladder (1, 2, 4, 8, 16, 24, 32, 40, … 256), a batch of 37 replays the 40-token graph — <strong>7.5% of rows wasted</strong> — and average waste across batch sizes 1–256 is <strong>8.4%</strong>, worst <strong>43.8%</strong> at batch 9 padding to 16. That waste is real GPU work on dummy rows, which is why capture ladders get denser where your traffic actually lives. Each captured graph also holds its own memory pool, so capturing more sizes costs GPU memory that could have been KV cache — the direct trade behind <code>FULL_DECODE_ONLY</code> existing at all. And capture happens at startup, for every size, which is part of why a vLLM server takes a minute to come up and then does not stutter: you pay once, up front, in startup time and memory, to never pay per step. The failure mode to know: anything that changes shapes or addresses — a new batch size above your capture max, a backend that cannot capture — silently falls back to eager, and your latency regresses by exactly the launch arithmetic above with no error anywhere. If decode latency jumps after a config change, check <code>--cudagraph-metrics</code> before you check the model.</p>
+<p><img alt="Padding" src="assets/cudagraph_padding.png" /></p>
+<h2>Takeaways</h2>
+<ul>
+<li>A decode step is hundreds of tiny kernels: <strong>660 launches ≈ 3.3 ms of CPU</strong> for a 32-layer model at 5 µs each. When that exceeds GPU step time, you are launch-bound and graphs are worth up to <strong>2.55x</strong> (1B) or <strong>1.24x</strong> (8B FP8) at batch 1.</li>
+<li><strong>Quantization and small models create the bottleneck</strong> graphs solve; 8B bf16 and 70B FP8 hide launches behind weight reads and gain ~nothing. Batch ≥32 also erases the penalty for 8B FP8.</li>
+<li>Piecewise graphs (attention eager) already cut 660 launches to <strong>65</strong>; full graphs cut it to <strong>1</strong> but need uniform decode and a capturable backend. <code>FULL_AND_PIECEWISE</code> — the default — picks per batch.</li>
+<li>The price is padding (<strong>8.4% average</strong> wasted rows on a standard capture ladder), graph memory taken from KV cache, and startup capture time. Silent eager fallback is the failure mode; watch cudagraph metrics.</li>
+<li>One reported deployment gained <strong>28% decode speed</strong> from the mode switch alone (single POC run — directional, not definitive).</li>
+</ul>
+<p><em>GDE lane, post 37 (extension past the 36-post lineup). Companion notebook: <code>vllm_cudagraph_measured.ipynb</code> — launch arithmetic, batch sweep, and padding waste, all runnable. Honesty note: step times are stated-model arithmetic (5 µs/launch, 20 kernels/layer, 3 TB/s HBM, 700 TFLOPS effective), not GPU measurements — rerun the notebook with your profiler's numbers; mode behaviour per vLLM's CUDA graphs design docs; the 28% figure is llm-d's single-run proof of concept. No Meta content per standing exclusion.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/vllm_cudagraph_measured.ipynb">vllm_cudagraph_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

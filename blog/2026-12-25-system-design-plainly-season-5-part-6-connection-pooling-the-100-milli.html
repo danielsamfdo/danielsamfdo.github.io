@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 5, Part 6: Connection Pooling: The 100 Milliseconds Before Your Request | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 5, Part 6: Connection Pooling: The 100 Milliseconds Before Your Request</h1>
+<div class="meta">2026-12-25 &middot; System design (Season 5, Part 6 — connection pooling, fresh 150ms vs pooled 50ms @50ms RTT, Little 200x0.1=20, backlog 180/s, fleet 100x5=500)</div>
+<article class="post">
+<p>Season 5: APIs &amp; the Request Path. Part 5 made responses smaller. Part 6 is about the time before the request is even sent. A fresh HTTPS call pays a TCP handshake (1 round trip), a TLS 1.3 handshake (1 more), and only then the request itself (a third). At a 50 ms round trip that is <strong>150 ms floor for a call whose actual work takes 50</strong> — two-thirds of the latency is ceremony. Connection pooling deletes the ceremony by keeping warm connections and lending them out. It is also a queue, a cache, and a fleet-wide multiplier, and each of those identities has a failure mode with numbers attached.</p>
+<h2>The ELI5 version</h2>
+<p>Opening a connection is like introducing yourself, verifying ID, and agreeing on a secret language before you can ask your question. Keep-alive means you stay in the room after the answer, so the next question starts immediately. A pool is the waiting room: per destination, a set of open connections that requests check out, use, and return. If the pool is at its cap and nothing is idle, the request waits — in your process, invisible to the downstream, which looks perfectly healthy while your latency burns. With HTTP/1.1 a connection carries one request at a time, so <strong>pool size is your concurrency</strong> to that host. HTTP/2 multiplexes many streams over one connection (servers commonly allow ~100 concurrent streams), so the pool shrinks to keeping one or a few connections healthy. Database pools work the same way with higher stakes, because the database has a hard connection ceiling.</p>
+<p><img alt="Round trips" src="assets/pool_rtt.png" /></p>
+<h2>The measured arithmetic</h2>
+<p>The handshake tax scales with distance. Fresh TCP+TLS 1.3 is 3 round trips against 1 pooled: at 1 ms RTT (same rack) you save 2 ms and nobody cares; at 10 ms (same region) 30 ms becomes 10; at <strong>50 ms (cross-country) 150 ms becomes 50, saving 100 ms per call</strong>; at 150 ms (intercontinental) 450 becomes 150. TLS 1.2 adds another round trip. This is why the classic bug — constructing a new HTTP client inside every request handler — is invisible in local testing and catastrophic in production: on localhost the tax is microseconds.</p>
+<p>Pool sizing is Little's law: <strong>connections needed = request rate × call duration</strong>. 200 req/s at 100 ms calls needs <strong>20 connections</strong>. 1,000 req/s at 50 ms needs 50. 50 req/s at 2-second calls needs 100 — slow calls, not high rate, are what eat pools. And a pool is a hard throughput cap: max req/s = pool ÷ duration. That cap is the number that matters when things go wrong.</p>
+<p><img alt="Little's law" src="assets/pool_little.png" /></p>
+<h2>Why it breaks: the slow downstream and the multiplying fleet</h2>
+<p>Watch what happens when the downstream slows 10x, from 100 ms to 1 s, under a steady 200 req/s. The pool that was exactly right at 20 now serves 20 req/s against 200 arriving: <strong>backlog grows 180 requests per second</strong>, and a request arriving 10 seconds into the incident waits roughly <strong>90 seconds</strong> for a connection — before its own 1-second call. A pool of 50 still backlogs at 150/s (~30 s waits). Only a pool of 200, sized for the <em>slow</em> duration, holds. But sizing for the slow case has its own cost: 200 concurrent calls into a struggling downstream is how you finish it off. This tension is the whole design problem. The resolution is not a bigger pool; it is a <strong>bounded acquire timeout</strong> (fail fast instead of queueing unboundedly), a circuit breaker from Season 2 Part 10, and shedding load. An unbounded pool wait converts a downstream slowdown into your own thread exhaustion, and the postmortem reads "the database was fine, we queued ourselves to death."</p>
+<p><img alt="Queue explosion" src="assets/pool_queue.png" /></p>
+<p>Second failure: <strong>fleet multiplication</strong>. Pool size is per process, but the dependency sees the sum. Twenty connections per pod exhausts a 500-connection database at <strong>25 pods</strong>; the 100-connection default several drivers ship exhausts it at <strong>5 pods</strong> — during a deploy, when old and new pods coexist, at half that. Every autoscaling event is a connection-count event. Size pools from the dependency's ceiling divided by fleet size, or put a pooler (PgBouncer and friends) in front so the database sees a fixed number.</p>
+<p><img alt="Fleet" src="assets/pool_fleet.png" /></p>
+<p>Third, the cache problems. Pooled connections go stale: if the server or load balancer closes idle connections at 60 s and your pool keeps them 90 s, you will periodically check out a corpse and eat a reset on a real request — so <strong>client idle timeout must be shorter than the server's</strong>. Pooled connections also pin DNS: a connection opened before a failover keeps talking to the old address until it dies, so bound <strong>max lifetime</strong> (30 minutes, jittered, is a common setting) to force periodic re-resolution. And leaks — a response body never closed, a stream never drained — return connections to the pool never; the pool drains to zero and every call waits for the acquire timeout. Use context managers; treat connection checkout like a lock.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>Fresh HTTPS costs <strong>3 round trips</strong> (TCP + TLS 1.3 + request); pooled costs 1. At 50 ms RTT that is <strong>150 ms vs 50 ms</strong> before any work happens. Create one shared client at startup, never per request.</li>
+<li>Size with Little's law: <strong>connections = rate × duration</strong>. 200 req/s × 100 ms = 20. Slow calls eat pools faster than high rates do.</li>
+<li>A pool is a throughput cap (pool ÷ duration). When the downstream slows 10x, a right-sized pool backlogs at <strong>180 req/s</strong> and waits hit ~90 s. Bound the acquire timeout; fail fast, break the circuit, shed load.</li>
+<li>Multiply by fleet size: 100 conns/pod × 5 pods = a 500-connection database, exhausted. Budget from the dependency's ceiling, or front it with a pooler.</li>
+<li>Client idle timeout &lt; server idle timeout, max lifetime bounded and jittered for DNS, and close every response — pools are caches, with a cache's staleness and leak problems.</li>
+</ul>
+<p><em>System Design, Plainly — Season 5: APIs &amp; the Request Path, Part 6. Companion notebook: <code>connection_pooling_measured.ipynb</code> — round-trip floors, Little's-law sizing, fleet multiplication, and backlog arithmetic, all runnable. Follow along on dev.to for Part 7. Honesty note: latency floors are round-trip arithmetic (TCP 1 RTT, TLS 1.3 1 RTT, request 1 RTT; DNS assumed cached); queue figures are stated-model backlog math at 200 req/s, not a load test. No Meta content per standing exclusion.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/connection_pooling_measured.ipynb">connection_pooling_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
