@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Attention Backends in vLLM: The One Log Line That Decides Your Step Time | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>Attention Backends in vLLM: The One Log Line That Decides Your Step Time</h1>
+<div class="meta">2026-12-26 &middot; GDE #38 extension / attention backends in vLLM (KV 128KiB/token, 16GiB/step batch32x4k 5.1ms floor, 40% vs 80% BW 12.8 vs 6.4ms, prefill 563TFLOP@32k)</div>
+<article class="post">
+<p>GDE lane, extension post #38. Every vLLM startup prints one unglamorous line — <code>Using FLASH_ATTN attention backend out of potential backends: [...]</code> — and most people scroll past it. Don't. That line names the kernel that will run attention for every layer, every token, for the life of the process. Attention is where decode spends its memory bandwidth and where prefill spends its FLOPs, so the difference between the best backend for your GPU and a silent fallback is not a rounding error. It is step time, measured below.</p>
+<h2>The ELI5 version</h2>
+<p>Attention is the part of the model where each new token looks back at everything before it. There are several ways to write that look-back as GPU code — FlashAttention, FlashInfer, a Triton implementation, FlexAttention — each tuned for different hardware and cache formats. vLLM keeps a registry of dozens of backends and, at startup, walks a priority list for your GPU generation and picks the first one compatible with your model, head size, block size, and KV-cache dtype. On Blackwell data-center GPUs the order is <strong>FLASHINFER → FLASH_ATTN → TRITON_ATTN → FLEX_ATTENTION</strong>; on Ampere/Hopper it flips the first two: <strong>FLASH_ATTN → FLASHINFER → TRITON_ATTN → FLEX_ATTENTION</strong>. FlashAttention itself resolves to FA3 on Hopper, FA4 on supported Blackwell, FA2 elsewhere. You can pin one with <code>--attention-backend FLASH_ATTN</code>, and vLLM validates it and errors loudly if it cannot run your config. The danger is the opposite path: no pin, first choice incompatible, quiet fall to the next name on the list.</p>
+<p><img alt="Priority" src="assets/attn_priority.png" /></p>
+<h2>The measured arithmetic: decode reads, prefill computes</h2>
+<p>Take an 8B-class GQA model: 32 layers, 8 KV heads, head dim 128. KV cache per token is 32 × 8 × 128 × 2 (K and V) × 2 bytes = <strong>128 KiB per token</strong>. Decode attention must read the whole cache for every sequence, every step. Batch 32 at 4k context reads <strong>16 GiB per step</strong> just for attention — at an H100's 3.35 TB/s peak bandwidth that is a <strong>5.1 ms floor</strong> before weights, sampling, or anything else. Batch 32 at 16k, or 64 at 8k, reads <strong>64 GiB: 20.5 ms of pure KV traffic per step</strong>. No backend repeals that arithmetic; what a backend decides is what fraction of peak bandwidth you actually achieve.</p>
+<p><img alt="KV read" src="assets/attn_kv_read.png" /></p>
+<p>That fraction is the whole game. At batch 32 × 4k, a kernel achieving 40% of peak bandwidth spends <strong>12.8 ms</strong> on the KV read; at 60% it spends <strong>8.5 ms</strong>; at 80%, <strong>6.4 ms</strong>. Same model, same GPU, same batch — a 2× spread in attention time from kernel efficiency alone, and at long context attention is most of the step. This is why the priority lists differ by GPU generation: FlashInfer's Blackwell kernels (including TensorRT-LLM's trtllm-gen path) are tuned for that silicon's memory system, while FlashAttention has the longer record on Hopper and Ampere. The list is a measured judgment, revised between releases — which also means an upgrade can change your backend, and your latency, without you touching a flag.</p>
+<p><img alt="Efficiency" src="assets/attn_efficiency.png" /></p>
+<p>Prefill flips the bottleneck. Prefill attention FLOPs scale with sequence length squared: for this model, 4 × seq² × hidden × layers. At 8k tokens that is <strong>35 TFLOP</strong> of attention alone — <strong>71 ms at 50% MFU, 51 ms at 70%</strong> on an H100's ~989 TFLOP BF16 peak. At 32k it is <strong>563 TFLOP: 1.14 s at 50% MFU vs 0.81 s at 70%</strong>. A backend that is excellent at decode's streaming reads but mediocre at prefill's dense math (or vice versa) shows up as a TTFT problem or a TPOT problem respectively, and composite backends now exist precisely because one kernel cannot win everywhere — vLLM ships Triton/FlashAttention and Triton/FlashInfer composites that route bidirectional image-token attention to Triton and causal text attention to the fast kernel, sharing one KV cache.</p>
+<p><img alt="Prefill" src="assets/attn_prefill.png" /></p>
+<h2>Why it breaks: the silent fallback</h2>
+<p>The classic trap is FP8 KV cache. It halves the 128 KiB/token above — genuinely valuable — but not every backend can read an FP8 cache on every GPU: FlashAttention 2, for example, cannot on some Ampere-class parts, so vLLM skips it and lands on FlashInfer if installed, else Triton. Nothing fails. Throughput just quietly reflects a different kernel than the one your benchmark used. The same silent demotion happens for unusual head sizes, block sizes a backend does not support, attention sinks, or a missing optional dependency in your image. Three habits prevent it. First, <strong>grep the startup log</strong> for the <code>Using ___ attention backend</code> line in every deployment and alert if it changes across releases. Second, <strong>pin <code>--attention-backend</code></strong> in production so an incompatible config fails loudly at startup instead of degrading silently — validation errors are a feature. Third, when you A/B a backend, measure TTFT and TPOT separately: you are testing two different bottlenecks (compute vs bandwidth) and a single tokens/sec number hides which one moved.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>vLLM picks your attention kernel from a per-GPU priority list: <strong>FlashInfer first on Blackwell, FlashAttention first on Ampere/Hopper</strong>, then Triton, then FlexAttention. The startup log names the winner — read it.</li>
+<li>Decode attention is a memory read: 8B GQA at batch 32 × 4k reads <strong>16 GiB/step, a 5.1 ms floor</strong> at H100 peak bandwidth; 32 × 16k reads 64 GiB and 20.5 ms.</li>
+<li>Kernel efficiency is step time: 40% vs 80% of peak bandwidth is <strong>12.8 ms vs 6.4 ms</strong> for the same step.</li>
+<li>Prefill attention is compute: 35 TFLOP at 8k, 563 TFLOP at 32k; 50% vs 70% MFU is <strong>1.14 s vs 0.81 s</strong> at 32k. Measure TTFT and TPOT separately.</li>
+<li>FP8 KV cache, odd head/block sizes, and missing deps cause <strong>silent fallback</strong> to a slower backend. Pin the backend in production and let validation fail loudly.</li>
+</ul>
+<p><em>GDE lane extension #38 (36-post lineup completed Dec 24). Companion notebook: <code>vllm_attention_backend_measured.ipynb</code> — KV-read floors, bandwidth-efficiency spread, and prefill MFU arithmetic, all runnable. Honesty note: bandwidth/MFU figures are stated-model arithmetic for an 8B-class GQA shape on H100-class specs (3.35 TB/s, ~989 TFLOP BF16), not a live vLLM benchmark; backend priority order and fallback behavior per current vLLM docs. No Meta content per standing exclusion.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/vllm_attention_backend_measured.ipynb">vllm_attention_backend_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

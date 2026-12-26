@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 5, Part 7: Serialization: 232 Bytes of JSON Is Really 65 | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 5, Part 7: Serialization: 232 Bytes of JSON Is Really 65</h1>
+<div class="meta">2026-12-26 &middot; System design (Season 5, Part 7 — serialization, JSON 232B vs proto 65B measured, names 63%, gzip batch 9.3 vs 8.2 B/rec)</div>
+<article class="post">
+<p>Season 5: APIs &amp; the Request Path. Part 5 made responses smaller with compression; Part 6 removed handshake ceremony. Part 7 is about the bytes themselves. Take one ordinary user record — id, email, name, balance, a few counters. As minified JSON it is <strong>232 bytes</strong>. Encoded protobuf-style, with field numbers instead of field names, the identical record is <strong>65 bytes: 3.6× smaller</strong>, measured, not claimed. Where did 167 bytes go? Mostly, you were shipping the word <code>account_balance_cents</code> on every single request.</p>
+<h2>The ELI5 version</h2>
+<p>JSON is self-describing: every field travels with its name, as text, every time. That is wonderful for humans and public APIs — you can read it, curl it, debug it at 3 a.m. Binary formats like Protocol Buffers move the names into a schema file (<code>.proto</code>) that both sides compile ahead of time; on the wire each field is a <strong>one-byte tag</strong> (field number packed with wire type) plus the value in binary. Integers become varints — 7 bits per byte, small numbers in 1–2 bytes — instead of decimal text. Avro goes one step further and ships no tags at all: position in the schema is the identity. The trade is always the same: JSON buys readability and evolvability with bytes and parse CPU; binary buys bytes and CPU with a schema you must version and code you must generate.</p>
+<p><img alt="Wire" src="assets/serde_wire.png" /></p>
+<h2>The measured arithmetic</h2>
+<p>I encoded the record both ways. Field names plus their quotes and colons are <strong>146 of the 232 JSON bytes — 63% of the payload is labels</strong>. The protobuf-style encoding spends ~1 tag byte per field (10 bytes total) and varints for the numbers: user_id 1234567 takes 3 bytes instead of 7 characters; a Unix timestamp, 5 bytes instead of 10; <code>true</code> is 1 byte instead of 4. Strings cost the same in both — email and name are 46 of the 65 binary bytes, which is why string-heavy payloads see smaller wins and integer/enum-heavy payloads see the largest. Published benchmarks agree on direction and rough size: typical reports are <strong>3–5× smaller and 3–10× faster to serialize</strong>, with decode gaps up to ~20× in Go microbenchmarks (124 ns vs 2,416 ns per message in one careful harness) because binary decode skips text scanning and ASCII-to-number conversion entirely.</p>
+<p><img alt="Sizes" src="assets/serde_sizes.png" /></p>
+<p><img alt="Varint" src="assets/serde_varint.png" /></p>
+<p>Now the honest complication, and it connects to Part 5: <strong>gzip erases most of the size gap at batch scale</strong>. A batch of 1,000 such records is 232,668 bytes as JSON and 64,726 protobuf-style — but gzipped, JSON collapses to <strong>9.3 bytes/record</strong> (the repeated field names compress to almost nothing) against protobuf's <strong>8.2</strong>. If your only problem is bandwidth and you already compress, binary formats buy you ~12%, not 3.6×. What compression does not refund is CPU: gzip JSON pays serialize + compress + decompress + parse on every hop, while binary pays a fraction of that once. And at single-message scale compression can even backfire — gzipping the lone 65-byte record made it <strong>81 bytes</strong>, larger than it started. The real binary-format win is parse CPU and per-message latency on internal, high-volume paths; the size win is real only when messages travel uncompressed or one at a time.</p>
+<p><img alt="Batch" src="assets/serde_batch.png" /></p>
+<h2>Why it breaks: schema evolution is the price</h2>
+<p>Binary formats fail in a way JSON cannot: <strong>field numbers are forever</strong>. Reuse a retired field number for a new meaning and old readers silently misinterpret data — no error, just wrong values. Rename a JSON field and clients break loudly; renumber a protobuf field and they break silently. The discipline that makes it safe is mechanical: never reuse numbers, reserve deleted ones, only add optional fields, and treat the <code>.proto</code> file as a published contract with review. Second failure: debugging. A JSON payload in a log is evidence; a protobuf payload is hex until someone runs it through the schema, so internal tooling (log decoders, <code>grpcurl</code>-style introspection) is part of the real cost. Third: the boundary rule. Public APIs, webhooks (Part 3), and anything a human or a third party must integrate against should stay JSON — the schema-coordination cost exceeds the byte savings. Internal service-to-service calls at thousands of requests per second, event streams, and storage formats are where binary pays. Interview version of the same answer: name the bottleneck first — bandwidth (compress JSON, done), CPU/latency (binary), or evolvability (JSON) — then pick.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>One user record, measured: <strong>232 B JSON vs 65 B protobuf-style (3.6×)</strong>; field names alone are <strong>63% of the JSON bytes</strong>.</li>
+<li>Integers are the biggest win: varints encode a timestamp in <strong>5 bytes vs 10 characters</strong>; strings cost the same in both formats, so payload shape decides the gain.</li>
+<li><strong>Gzip mostly closes the size gap at batch scale</strong> (9.3 vs 8.2 B/record over 1,000 records) but refunds none of the parse/compress CPU. Binary's durable win is CPU and latency, not just bytes.</li>
+<li>Compressing tiny single messages can grow them: 65 B → <strong>81 B</strong> gzipped. Threshold your compression.</li>
+<li>Field numbers are forever: never reuse, reserve deletions, add-only evolution. JSON for public/human boundaries; binary for internal high-volume paths.</li>
+</ul>
+<p><em>System Design, Plainly — Season 5: APIs &amp; the Request Path, Part 7. Companion notebook: <code>serialization_measured.ipynb</code> — the exact record encoded both ways, varint arithmetic, and gzip-at-batch-scale, all runnable. Follow along on dev.to for Part 8. Honesty note: sizes are measured on the stated record with a hand-rolled protobuf-style encoder (same wire rules: tag + varint/length-delimited); speed multipliers are cited published benchmarks, not re-measured here. No Meta content per standing exclusion.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/serialization_measured.ipynb">serialization_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
