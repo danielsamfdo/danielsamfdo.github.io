@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sampling in vLLM: The 131 MB Tensor Between the Model and Your Token | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>Sampling in vLLM: The 131 MB Tensor Between the Model and Your Token</h1>
+<div class="meta">2026-12-27 &middot; GDE #39 extension / sampling in vLLM (logits 0.513MB/seq, 131.3MB@batch256, 5-pass 196us floor, CPU sort 1.2ms/row, logprobs 78B/entry top5 195KiB/512tok, n=8 KV 320->768MiB)</div>
+<article class="post">
+<p>GDE lane, extension post #39. The forward pass gets the glory, but every decode step ends with a second job: turning a row of logits — one score for every token in the vocabulary — into a single chosen token, under whatever temperature, top-p, penalties, and logprobs the request asked for. That job runs on a surprisingly large tensor, and three of its knobs (<code>logprobs</code>, <code>n</code>, and naive top-p) cost far more than people expect. Measured below.</p>
+<h2>The ELI5 version</h2>
+<p>For a Llama-3-class vocabulary of 128,256 tokens, one sequence's logits in FP32 are 128,256 × 4 bytes = <strong>0.513 MB</strong>. That sounds small until you multiply by the decode batch: batch 32 is <strong>16.4 MB</strong>, batch 128 is <strong>65.7 MB</strong>, batch 256 is <strong>131.3 MB</strong> of logits produced, transformed, and reduced every single step. vLLM's sampler then applies the request's settings in a fixed order — grammar mask, allowed tokens and logit bias, repetition/frequency/presence penalties, bad words, temperature division, min-p, then top-k and top-p — before drawing the token (greedily at temperature 0). Order matters where steps don't commute: a logit bias added before a repetition penalty is not the same request as the reverse.</p>
+<p><img alt="Logits" src="assets/sampling_logits.png" /></p>
+<h2>The measured arithmetic: passes are cheap, sorts are not</h2>
+<p>Most sampler steps are elementwise: divide by temperature, subtract a penalty, mask below a threshold. Each pass over the batch-256 logits tensor moves 131 MB; five passes move 657 MB, which at an H100's 3.35 TB/s peak bandwidth is a <strong>196 µs floor</strong> — batch 128 is 98 µs, batch 32 is 25 µs. Against a decode step measured in milliseconds, fused elementwise sampling is noise. That is the good news, and it is why modern vLLM keeps the sampler on GPU with fused kernels.</p>
+<p><img alt="Passes" src="assets/sampling_passes.png" /></p>
+<p>Top-p is the exception. As written in the papers, nucleus sampling sorts the whole vocabulary by probability and walks the cumulative sum. Sorting one 128,256-element row on a CPU takes a measured <strong>median 1.2 ms</strong> on this machine — for a batch of 128 sequences done serially that is ~150 ms per decode step, an order of magnitude more than the model step it follows. Nobody ships that: engines use GPU top-k selection and threshold-based filtering to avoid the full sort, and pairing a modest <code>top_k</code> (say 50) with <code>top_p</code> shrinks the candidate set before the cumulative-probability walk. The lesson for API users is concrete: <code>top_p=0.95</code> alone asks for the expensive path; <code>top_k=50, top_p=0.95</code> asks for nearly the same distribution through the cheap one. Min-p is cheaper still — one comparison against the top token's probability, no sort at all.</p>
+<h2>Why it breaks: logprobs and n, the quiet multipliers</h2>
+<p>Two request parameters multiply cost without touching the model. First, <code>logprobs</code>. A single logprob entry in JSON — token, logprob, byte list — measures <strong>78 bytes</strong> in the notebook below. Top-5 logprobs are therefore <strong>390 bytes per output token</strong>, and a 512-token reply carries <strong>195 KiB of logprob JSON</strong> against roughly 2 KiB of actual reply text: a ~100× payload multiplier. Top-20 is <strong>780 KiB per reply</strong>. <code>prompt_logprobs</code> is worse, because it scales with prompt length: top-5 over an 8k prompt is about 3.1 MB of JSON before generation starts. None of this is GPU time — it is serialization, network, and client parsing, paid on every request, usually because someone left <code>logprobs=5</code> on from a debugging session.</p>
+<p><img alt="Logprobs" src="assets/sampling_logprobs.png" /></p>
+<p>Second, <code>n</code>. Asking for <code>n=8</code> parallel samples does not reuse one decode: it creates eight sequences. The prompt's KV can be shared, but each sample grows its own output KV and occupies a decode-batch slot every step. For an 8B-class GQA model at 128 KiB of KV per token, a 2k prompt plus 512 output tokens is <strong>320 MiB at n=1 and 768 MiB at n=8</strong> — and, more importantly, eight sequences' worth of scheduler slots, so one <code>n=8</code> request displaces seven other users' worth of batch. Price it, cap it, or sample sequentially client-side if latency allows.</p>
+<p><img alt="n" src="assets/sampling_n.png" /></p>
+<h2>Takeaways</h2>
+<ul>
+<li>The sampler works on <strong>0.513 MB of FP32 logits per sequence</strong> at a 128,256 vocab: 65.7 MB at batch 128, 131.3 MB at batch 256, every step.</li>
+<li>Elementwise steps (temperature, penalties, min-p, masks) are cheap when fused: five passes at batch 256 have a <strong>196 µs bandwidth floor</strong> on H100.</li>
+<li>Naive top-p sorts the vocabulary — a measured <strong>1.2 ms per row on CPU</strong>, ~150 ms for batch 128 serially. Pair <code>top_k</code> with <code>top_p</code>, or use min-p, to stay on the cheap path.</li>
+<li><code>logprobs</code> is a payload multiplier: <strong>78 B/entry measured</strong>, top-5 over 512 tokens = 195 KiB of JSON vs ~2 KiB of text. Turn it off outside debugging.</li>
+<li><code>n=8</code> is eight sequences: KV grows <strong>320 → 768 MiB</strong> in the worked example and decode slots multiply by eight. Cap it like you mean it.</li>
+</ul>
+<p><em>GDE lane extension #39 (36-post lineup completed Dec 24). Companion notebook: <code>vllm_sampling_measured.ipynb</code> — logits tensor sizes, the CPU sort measurement, logprob payload bytes, and n&gt;1 KV arithmetic, all runnable. Honesty note: tensor/payload figures are stated-shape arithmetic and locally measured JSON/sort timings, not a live vLLM benchmark; sampler step order per current vLLM docs and source. No Meta content per standing exclusion.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/vllm_sampling_measured.ipynb">vllm_sampling_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
