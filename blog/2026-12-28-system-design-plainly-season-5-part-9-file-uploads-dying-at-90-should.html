@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 5, Part 9: File Uploads: Dying at 90% Should Cost 8 MiB, Not 450 | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 5, Part 9: File Uploads: Dying at 90% Should Cost 8 MiB, Not 450</h1>
+<div class="meta">2026-12-28 &middot; System design (Season 5, Part 9 — resumable uploads, 500MiB@20Mbps 210s, drop90% 450MiB vs 8MiB part, 5MiB floor/10k cap, orphans 472GB)</div>
+<article class="post">
+<p>Season 5 is about APIs and the request path. Parts 1–8 covered idempotency, pagination, webhooks, ETags, compression, connection pooling, serialization, and push transports. This part is the request that is not small: a user uploading a 500 MiB video from a train. The naive design — one big PUT — has a failure cost that scales with the file. The fix, multipart resumable upload, caps the failure cost at one part. The arithmetic is not subtle.</p>
+<h2>The ELI5 version</h2>
+<p><strong>Single PUT:</strong> the client sends the whole file in one request. If the connection drops at 90%, the server has 450 MiB of a file it cannot use, and the client starts over from byte zero. <strong>Multipart upload:</strong> the client asks the server to open an upload session, splits the file into parts (say 8 MiB each), and uploads each part separately — usually directly to object storage via presigned URLs, so the bytes never touch your server. Each part returns an ETag; when all parts are in, the client calls complete with the ordered part list and the object appears atomically — it does not exist before that call, and it is whole after it. A dropped connection now costs at most the part in flight. <strong>tus</strong> is the open-protocol cousin: the server tracks a byte offset and the client resumes from exactly there.</p>
+<h2>The measured arithmetic: blast radius and part size</h2>
+<p>A 500 MiB file on a 20 Mbps uplink takes <strong>210 seconds</strong> clean. Drop at 90% with a single PUT and you re-send <strong>450 MiB — another 189 seconds</strong>. The same file as 63 parts of 8 MiB loses at most one part: <strong>8 MiB, 3.4 seconds</strong>. That is a 56× smaller failure, bought with 63 requests instead of one.</p>
+<p><img alt="Blast" src="assets/upload_blast.png" /></p>
+<p>Part size is the dial. Smaller parts shrink the retry but multiply requests, presigned URLs, and bookkeeping; larger parts do the reverse. For the 500 MiB file: 5 MiB parts mean 100 parts and a 2.1-second worst-case retry; 64 MiB parts mean 8 parts and a 27-second retry. Object storage also fences the dial: on S3 a part is at least <strong>5 MiB</strong> (except the last) and an upload has at most <strong>10,000 parts</strong>, so 5 MiB parts cap your file at <strong>48.8 GiB</strong>. A 100 GiB file needs parts of at least 10.2 MiB; a 1 TiB file needs <strong>104.9 MiB parts minimum</strong> — the cap chooses your part size for you at scale, so compute it as max(5 MiB, file_size / 10,000) up front, not after part 9,999 fails. AWS's rule of thumb is to switch to multipart around 100 MB; a single PUT tops out at 5 GB regardless.</p>
+<p><img alt="Parts" src="assets/upload_parts.png" /></p>
+<p><img alt="Cap" src="assets/upload_cap.png" /></p>
+<p>The second reason for presigned multipart is your own network card. If uploads proxy through your server, 50 concurrent users at 20 Mbps each is <strong>1.0 Gbps</strong> — a saturated 1 Gbps NIC doing nothing but forwarding bytes; 200 users is 4 Gbps. With presigned URLs the bytes flow client-to-storage directly and your server only signs part URLs and calls complete: kilobytes of control traffic per upload instead of the file itself. Parallel parts (3–8 at a time is typical) also fill a fat pipe better than one TCP stream, though on a single bottleneck uplink they mostly buy resilience, not speed.</p>
+<p><img alt="Proxy" src="assets/upload_proxy.png" /></p>
+<h2>Why it breaks: orphans, expiry, and trust</h2>
+<p>Three failure modes survive the happy path. First, <strong>orphaned parts</strong>: parts of an unfinished upload sit in the bucket, billed as storage, until someone completes or aborts. A thousand abandoned uploads at 450 MiB stored is <strong>472 GB</strong> you pay for monthly. The fix is a lifecycle rule that aborts incomplete multipart uploads after a few days — set it on day one, not after the first storage bill surprises you. Second, <strong>presigned URL expiry</strong>: a part URL signed for an hour dies mid-upload on a slow connection, so the client must be able to ask for fresh URLs and resume by listing which parts storage already has — resume state lives in the storage, not in the client's memory. Third, <strong>trust</strong>: a presigned URL is a bearer capability, and the client declares the file size — sign the expected part sizes, verify part count and total bytes server-side before completing, and scan the assembled object before it becomes visible to anyone else. Complete is the moment of publication; treat it as one.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>Single-PUT failure cost scales with the file: 500 MiB at 20 Mbps is 210 s clean, and a drop at 90% re-sends <strong>450 MiB (189 s)</strong>. Multipart caps the loss at one part: <strong>8 MiB (3.4 s)</strong> — 56× smaller.</li>
+<li>Part size is retry cost vs request count; storage fences it: <strong>5 MiB floor, 10,000-part cap</strong>, so 5 MiB parts max out at 48.8 GiB and a 1 TiB file needs ≥104.9 MiB parts.</li>
+<li>Presigned URLs keep bytes off your server: proxying 50 users × 20 Mbps saturates a <strong>1 Gbps NIC</strong>; direct-to-storage costs you only signing and completing.</li>
+<li>The object appears atomically at complete — verify sizes and scan before that call, because it is the publication moment.</li>
+<li>Set the abort-incomplete-uploads lifecycle rule immediately: 1,000 abandoned uploads ≈ <strong>472 GB</strong> of billed orphan parts.</li>
+</ul>
+<p><em>Follow along for the next part of Season 5 — follow the author on dev.to so Part 10 lands in your feed. Companion notebook: <code>resumable_uploads_measured.ipynb</code> — upload times, part-size limits, orphan storage, and proxy bandwidth arithmetic, all runnable. Honesty note: figures are stated-assumption arithmetic (500 MiB, 20 Mbps); multipart limits per current S3 documentation as reported Nov 2026. No Meta content per standing exclusion.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/resumable_uploads_measured.ipynb">resumable_uploads_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

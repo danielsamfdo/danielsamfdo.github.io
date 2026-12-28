@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Preemption in vLLM: The 166ms Eviction That Saves the Batch | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>Preemption in vLLM: The 166ms Eviction That Saves the Batch</h1>
+<div class="meta">2026-12-28 &middot; GDE #40 extension / preemption in vLLM (4k victim 512MiB KV, recompute 166ms vs swapRT 33.6ms, breakeven 80% cache survival, thrash 1/s=16.6% GPU)</div>
+<article class="post">
+<p>GDE lane, extension post #40. Admission in vLLM is reversible. The scheduler lets requests in, they grow one token at a time, and when the KV cache runs out of blocks it throws a running request back to the waiting queue — freeing its blocks so the rest can finish. That is preemption, and it is the correct call: the alternative is deadlock, where every sequence waits for one more block and none ever completes. But an eviction is not free, and the price depends on a number most people never compute.</p>
+<h2>The ELI5 version</h2>
+<p>Think of the KV cache as a hotel with a fixed number of rooms (blocks of 16 tokens). Guests check in with a prompt and keep taking one more room per generated token. If the hotel fills, the manager evicts the most recently arrived guest — victim selection runs from the end of the running queue, so older requests keep making progress — and that guest later re-checks-in and redoes their prefill. In current vLLM (the V1 engine) there is exactly one recovery path: <strong>recompute</strong>. The old V0 engine also had <strong>swap</strong> — copy the victim's KV blocks to CPU memory over PCIe and copy them back — but swap and its <code>--swap-space</code> flag are gone in V1. The docs' advice when you see preemptions is blunt: raise <code>gpu_memory_utilization</code>, lower <code>max_num_seqs</code> or <code>max_num_batched_tokens</code>, or add tensor parallelism to free KV space per GPU.</p>
+<h2>The measured arithmetic: what an eviction costs</h2>
+<p>Take an 8B-class GQA model at 128 KiB of KV per token. A 4,096-token sequence holds <strong>512 MiB of KV</strong>. Recomputing it means re-running prefill: roughly 2 × 8B × 4,096 ≈ <strong>65.5 TFLOP</strong>, which at 40% of an H100's BF16 peak is <strong>~166 ms of GPU time</strong>. The old swap path would have moved 512 MiB each way; at an effective 32 GB/s of PCIe that is a <strong>33.6 ms round trip</strong> — five times faster on paper. At 16k tokens the gap widens in absolute terms: 663 ms to recompute, 134 ms to swap.</p>
+<p><img alt="Restore" src="assets/preempt_restore.png" /></p>
+<p>So why did V1 delete the faster path? Because recompute rarely pays full price. Freed blocks go back into the pool as prefix-cache entries, and when the victim is re-admitted, every block that survived is a cache hit — only the missing suffix is re-prefilled. At 50% block survival the 4k recompute drops to 83 ms; at 90% it is <strong>16.6 ms, half the swap round trip</strong>, with no PCIe traffic, no pinned CPU pool, and no copy step stalling every other running sequence. Break-even against swap sits near <strong>80% cache survival</strong> in this model. Swap's cost is fixed; recompute's cost is discounted by exactly the mechanism the engine already maintains. That, plus the code deleted, is the trade V1 made.</p>
+<p><img alt="Cache" src="assets/preempt_cache.png" /></p>
+<h2>Why it breaks: admission math and the thrash tax</h2>
+<p>Preemption is usually self-inflicted at admission time. A 40 GiB KV pool at 128 KiB/token holds <strong>327,680 tokens — exactly 80 sequences of 4k</strong>. Admit 96 such sequences (because <code>max_num_seqs</code> said you could) and you are at 120% of the pool before anyone generates a token; every decode step then needs blocks that do not exist, and the scheduler evicts to make room. The victims re-enter, grow, and get evicted again. That loop has a price: at one 4k-token preemption per second you spend <strong>16.6% of a GPU re-prefilling work it already did</strong>; at five per second it is <strong>82.8%</strong> — the GPU is almost entirely a machine for redoing its own past, and throughput collapses while utilization looks perfect.</p>
+<p><img alt="Pool" src="assets/preempt_pool.png" /></p>
+<p><img alt="Thrash" src="assets/preempt_thrash.png" /></p>
+<p>The operational read: watch the preemption counter (<code>vllm:num_preemptions</code> in Prometheus, cumulative count in the stats log). Occasional preemptions under a burst are the system working. A steady rate means your admission limits promise more concurrency than your KV pool can hold — size <code>max_num_seqs</code> from pool tokens divided by your real p95 sequence length, not from the default. And remember the victim pays twice: once in re-prefill latency added to its own end-to-end time, and once in queue position, since it re-enters behind work that arrived while it was running. Long-tail latency under overload is mostly this story.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>Preemption is reversible admission: when KV blocks run out, vLLM evicts the youngest running sequence so the rest can finish instead of deadlocking.</li>
+<li>A 4k-token victim on an 8B GQA model holds <strong>512 MiB of KV</strong>; full recompute is ~65.5 TFLOP ≈ <strong>166 ms</strong> at 40% MFU, vs a 33.6 ms swap round trip in the deleted V0 path.</li>
+<li>Prefix-cache survival discounts recompute: break-even vs swap near <strong>80% survival</strong>; at 90% recompute is 16.6 ms. That is why V1 is recompute-only.</li>
+<li>Size admission from the pool: 40 GiB ÷ 128 KiB/token = 327,680 tokens = <strong>80 sequences of 4k</strong>. Admitting 96 guarantees evictions.</li>
+<li>Thrash is measurable: <strong>1 preemption/s ≈ 16.6% of a GPU</strong> spent re-prefilling; 5/s ≈ 82.8%. Alert on the counter, not on utilization.</li>
+</ul>
+<p><em>GDE lane extension #40 (36-post lineup completed Dec 24). Companion notebook: <code>vllm_preemption_measured.ipynb</code> — KV sizes, recompute-vs-swap costs, cache-survival break-even, and pool/thrash arithmetic, all runnable. Honesty note: figures are stated-shape arithmetic (8B GQA, 128 KiB/token, 40% MFU, 32 GB/s effective PCIe), not a live vLLM benchmark; preemption behavior and tuning guidance per current vLLM docs. No Meta content per standing exclusion.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/vllm_preemption_measured.ipynb">vllm_preemption_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
