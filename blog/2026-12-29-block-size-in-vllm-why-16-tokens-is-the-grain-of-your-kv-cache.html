@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Block Size in vLLM: Why 16 Tokens Is the Grain of Your KV Cache | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>Block Size in vLLM: Why 16 Tokens Is the Grain of Your KV Cache</h1>
+<div class="meta">2026-12-29 &middot; GDE #41 extension / KV block size in vLLM (B16=2MiB/block, batch256 waste 240MiB vs B128 2032MiB, prefix1000 reuse 992 vs 896)</div>
+<article class="post">
+<p>GDE lane, extension post #41. Every number in your vLLM deployment — concurrency, prefix-cache hit rate, preemption rate — is downstream of one constant most people never touch: <code>DEFAULT_BLOCK_SIZE = 16</code>. The KV cache is cut into blocks of 16 tokens, blocks are the unit of allocation, sharing, hashing, and eviction, and 16 is not an accident. It is the point where three different costs cross.</p>
+<h2>The ELI5 version</h2>
+<p>PagedAttention treats KV memory like an operating system treats RAM: fixed-size pages (blocks), handed out on demand, tracked per sequence in a block table. A block holds the keys and values for 16 consecutive tokens across every layer. On an 8B-class GQA model at 128 KiB of KV per token, one block is <strong>2 MiB</strong>, and a 40 GiB KV pool is <strong>20,480 blocks</strong>. Sequences grow one token at a time but allocate one block at a time, so the last block of every sequence is partly empty. That partly-empty tail is where block size sends its bill.</p>
+<h2>The measured arithmetic: three costs, one knob</h2>
+<p><strong>Cost 1 — internal fragmentation.</strong> A sequence's length modulo the block size is uniformly distributed, so the average tail waste is (B−1)/2 tokens per sequence. At B=16 that is 7.5 tokens; across a batch of 256 sequences, <strong>240 MiB</strong> of your pool is allocated-but-empty. At B=128 the same batch wastes <strong>2,032 MiB — nearly 2 GiB</strong>, and at B=8 it drops to 112 MiB. Whether you care depends entirely on sequence length: at 4k tokens B=16 wastes 0.18% of allocated KV (noise), but at 128 tokens it wastes <strong>5.5%</strong>, and B=128 wastes a third of everything it allocates. This is exactly what the PagedAttention paper's sweep found: block sizes 16–128 performed best on ShareGPT's long sequences, while larger blocks significantly degraded the short-sequence Alpaca trace. Hence the default: 16.</p>
+<p><img alt="Waste" src="assets/block_waste.png" /></p>
+<p><img alt="Short" src="assets/block_short.png" /></p>
+<p><strong>Cost 2 — prefix-cache granularity.</strong> Only whole blocks are content-addressed and reusable. A shared 1,000-token system prompt yields floor(1000/16)×16 = <strong>992 reusable tokens</strong> at B=16 — 8 tokens recomputed. At B=128 you reuse 896 and recompute 104, over 10% of the prefix, every request. Finer blocks make the cache match at finer grain; this is also why newer vLLM separates the hash granularity (<code>hash_block_size</code>, which can be as fine as 8) from the physical block size.</p>
+<p><img alt="Prefix" src="assets/block_prefix.png" /></p>
+<p><strong>Cost 3 — the other direction: kernel and metadata overhead.</strong> Smaller is not free. The attention kernel processes KV block by block; larger blocks mean more contiguous work per block and better hardware utilization, which is why some backends override the default upward (watch for the <code>Setting kv cache block size to ...</code> log line — the backend, not you, may have chosen). Metadata, by contrast, is a non-issue at any sane size: 256 sequences of 4k tokens at B=16 need 65,536 block-table entries, <strong>512 KiB</strong> at 8 bytes each. Nobody should pick a block size to save metadata.</p>
+<p><img alt="Size" src="assets/block_size.png" /></p>
+<h2>Why it breaks: when the grain fights the workload</h2>
+<p>Block size breaks you in two regimes. Short-sequence, high-concurrency serving (classification, embedding-style prompts, short chat turns) pays the fragmentation tax at full rate: at 128-token sequences and batch 256, B=128 throws away a third of the pool, which shows up as lower max concurrency and earlier preemptions, not as an error. And prefix-heavy agent workloads pay the granularity tax: every tool-call template and system prompt that doesn't align to a block boundary donates its tail to recompute, per request, forever. The fixes are boring and effective: leave B=16 unless a backend forces otherwise, align shared prompt prefixes so they end near block boundaries (a 992-token prefix beats a 1,000-token one), and if your sequences are genuinely long and uniform, a larger block is a legitimate kernel-utilization trade — measured on your trace, not copied from a blog.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>vLLM's KV cache grain is <strong>16 tokens</strong> by default: 2 MiB per block on an 8B GQA model, 20,480 blocks in a 40 GiB pool.</li>
+<li>Average tail waste is (B−1)/2 tokens per sequence: batch 256 wastes <strong>240 MiB at B=16, 2,032 MiB at B=128</strong>.</li>
+<li>Fragmentation only bites short sequences: 5.5% at 128 tokens (B=16), 0.18% at 4k; B=128 wastes 33% at 128 tokens.</li>
+<li>Prefix reuse is whole-block only: a 1,000-token shared prefix reuses <strong>992 tokens at B=16 vs 896 at B=128</strong>.</li>
+<li>Metadata is trivial (512 KiB for 256×4k); the real counterweight to small blocks is kernel utilization, which is why backends sometimes raise the size for you.</li>
+</ul>
+<p><em>GDE lane extension #41 (36-post lineup completed Dec 24). Companion notebook: <code>vllm_block_size_measured.ipynb</code> — fragmentation, prefix granularity, and block-table arithmetic, all runnable. Honesty note: figures are stated-shape arithmetic (8B GQA, 128 KiB/token), not a live vLLM benchmark; default block size, hash granularity, and backend override behavior per current vLLM docs/source; the 16–128 sweep result is from the PagedAttention paper. No Meta content per standing exclusion.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/vllm_block_size_measured.ipynb">vllm_block_size_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

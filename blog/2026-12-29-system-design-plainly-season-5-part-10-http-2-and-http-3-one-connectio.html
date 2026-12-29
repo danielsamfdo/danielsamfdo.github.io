@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 5, Part 10: HTTP/2 and HTTP/3: One Connection, 100 Streams, One Lost Packet | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 5, Part 10: HTTP/2 and HTTP/3: One Connection, 100 Streams, One Lost Packet</h1>
+<div class="meta">2026-12-29 &middot; System design (Season 5, Part 10 finale — HTTP/2/3 multiplexing, 100 resources 17 rounds/850ms vs 1, 1% loss ~20 packets ~1027ms serial stall, slow start 8 vs 6 RTT)</div>
+<article class="post">
+<p>Season 5 finale. Every part of this season was about the request path — idempotency, pagination, webhooks, ETags, compression, pooling, serialization, push, uploads. The finale is the road itself: the protocol your requests travel on, and the one queue that three generations of HTTP kept moving but only the third actually deleted.</p>
+<h2>The ELI5 version</h2>
+<p>HTTP/1.1 is a single-lane road: one request at a time per connection, responses in order, no overtaking. Browsers worked around it by opening about <strong>six connections per origin</strong> — six lanes, six handshakes, six congestion windows. HTTP/2 (2015) kept one connection and split it into <strong>streams</strong>: binary frames tagged by stream ID, interleaved freely, so a slow image no longer blocks the stylesheet behind it. HTTP/3 (2022) kept the streams and replaced TCP with QUIC over UDP, giving each stream its own reliability. Same semantics, three different answers to one question: when something is slow or lost, who else has to wait?</p>
+<h2>The measured arithmetic: the queue, then the packet</h2>
+<p>Take a page with 100 small resources, 50 ms RTT, latency-bound. HTTP/1.1's six connections process them in ceil(100/6) = <strong>17 rounds ≈ 850 ms of pure queueing</strong> before transfer time even counts. HTTP/2 multiplexes all 100 streams onto one connection: <strong>1 round, 50 ms</strong>. The transfer floor is the same either way — 3 MB at 100 Mbps is 240 ms — so on a fast link, HTTP/1.1 spends more time queueing than moving bytes. Header compression adds a quieter win: 100 requests at ~800 B of repeated headers is 80 KB on HTTP/1.1; HPACK (HTTP/2) or QPACK (HTTP/3) indexes the repeats and can cut that to roughly a tenth.</p>
+<p><img alt="Waves" src="assets/h2_waves.png" /></p>
+<p><img alt="Headers" src="assets/h2_headers.png" /></p>
+<p>Now lose a packet. 3 MB is about 2,055 packets; at 1% loss you expect <strong>~20 lost packets</strong> in that one page load. Under HTTP/1.1, each loss stalls one of six connections — a sixth of your work waits. Under HTTP/2, TCP's ordered byte stream holds back <em>every</em> stream until the retransmission lands: one lost packet stalls 100% of in-flight work, and if those ~20 losses stall serially at one RTT each, that is <strong>~1,027 ms</strong> of frozen page — worse than the queue multiplexing deleted. This is TCP head-of-line blocking, and on lossy mobile networks it can make HTTP/2 slower than the six HTTP/1.1 connections it replaced. HTTP/3's QUIC delivers each stream independently: a lost packet stalls only its own stream — roughly 1% of the work in our 100-stream example. The queue finally has nowhere left to hide.</p>
+<p><img alt="HOL" src="assets/h2_hol.png" /></p>
+<h2>Why it breaks: the costs nobody puts in the brochure</h2>
+<p>Multiplexing has a mirror-image cost: <strong>one connection means one slow start</strong>. A fresh TCP connection may send only ~10 MSS (≈14.6 KB) in its first RTT, doubling each round. Six HTTP/1.1 connections start with ~87.6 KB of aggregate window and can move 3 MB in about <strong>6 RTTs (300 ms)</strong>; one HTTP/2 connection needs about <strong>8 RTTs (400 ms)</strong> on a cold connection. Warm, reused connections erase this — which is why connection reuse (Part 6) matters more, not less, under HTTP/2, and why domain sharding, the old HTTP/1.1 trick, actively hurts now: it fragments the one warm connection multiplexing wanted to share. HTTP/3 adds its own bills: QUIC runs in user space (more CPU per byte than kernel TCP), UDP is blocked or throttled on some networks, and debugging tools lag a decade behind TCP's. The interview-plus-real-world answer: HTTP/2 for almost everything, HTTP/3 where loss is real (mobile, global, lossy last miles), and never reintroduce per-resource connections or sharding to "parallelize" — you would be rebuilding the queue.</p>
+<p><img alt="SlowStart" src="assets/h2_slowstart.png" /></p>
+<h2>Takeaways</h2>
+<ul>
+<li>HTTP/1.1: one request at a time per connection, ~6 connections per origin. 100 small resources at 50 ms RTT = <strong>17 rounds ≈ 850 ms of queueing</strong>.</li>
+<li>HTTP/2 multiplexes 100 streams on one connection: <strong>1 round</strong>, plus HPACK header compression (80 KB → ~10 KB illustrative for 100 requests).</li>
+<li>But TCP head-of-line blocking means one lost packet stalls <strong>all</strong> HTTP/2 streams; ~20 expected losses at 1% loss on 3 MB can freeze the page for ~1 s serially.</li>
+<li>HTTP/3/QUIC gives each stream independent reliability: a loss stalls only its stream. Cost: user-space CPU, UDP middleboxes, thinner tooling.</li>
+<li>One connection also means one slow start (3 MB in ~8 RTTs cold vs ~6 with six connections) — reuse connections, kill domain sharding.</li>
+</ul>
+<p><em>Season 5 finale — the request path, end to end. Companion notebook: <code>http2_multiplexing_measured.ipynb</code> — queueing rounds, loss arithmetic, and slow-start rounds, all runnable. Honesty note: figures are stated-model arithmetic (100 resources, 50 ms RTT, 1,460-byte packets, ~10 MSS initial window), not a browser benchmark; protocol facts per RFC 9113 (HTTP/2), RFC 9000–9002 (QUIC), RFC 9114 (HTTP/3). Follow along on dev.to for Season 6 — same format, one concept per part, numbers first.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/http2_multiplexing_measured.ipynb">http2_multiplexing_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
