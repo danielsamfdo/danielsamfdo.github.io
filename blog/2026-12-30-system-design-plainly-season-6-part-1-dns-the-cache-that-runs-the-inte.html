@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 6, Part 1: DNS: The Cache That Runs the Internet on a TTL | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 6, Part 1: DNS: The Cache That Runs the Internet on a TTL</h1>
+<div class="meta">2026-12-30 &middot; System design (Season 6, Part 1 — DNS TTL, 1440 vs 24 q/day, 1667 vs 28 qps @100k resolvers, 24ms mean @90% hit)</div>
+<article class="post">
+<p>Season 6 opens with the system every other system silently depends on. Before your load balancer, your CDN, or your connection pool can do anything, a name has to become an address. DNS does that billions of times a day — not by being fast, but by almost never being asked. It is a planetary cache with exactly one coherence mechanism: a timer.</p>
+<h2>The ELI5 version</h2>
+<p>DNS is a phone book split into layers. Your device asks a <strong>recursive resolver</strong> (your ISP's, or 8.8.8.8 / 1.1.1.1). If the resolver knows the answer, it replies from cache in ~10 ms. If not, it walks the hierarchy: a <strong>root</strong> server says who handles <code>.com</code>, the <strong>TLD</strong> server says who handles <code>example.com</code>, and the <strong>authoritative</strong> server gives the actual address. Every answer carries a <strong>TTL</strong> — how many seconds it may be cached. There is no invalidation, no push, no coordination between resolvers. When you change a record, the old answer keeps being served until every cached copy's timer runs out. That single design choice — TTL-bounded staleness — is why DNS scales to the whole internet and why "propagation" takes as long as it does.</p>
+<h2>The measured arithmetic: TTL is a query-volume dial</h2>
+<p>A resolver that serves a popular name re-asks the authoritative server once per TTL period, so queries per resolver per day = 86,400 / TTL. At TTL 60 s that is <strong>1,440 queries/day</strong>; at 300 s, 288; at 3,600 s, <strong>24</strong>; at 86,400 s, 1. Now multiply by the resolver population: if 100,000 resolvers cache your name, authoritative load is 100,000 / TTL queries per second — <strong>1,667 qps at TTL 60, 333 qps at 300, 28 qps at 3,600</strong>. Dropping TTL from an hour to a minute multiplies your authoritative bill and load by 60, in exchange for failover that completes in a minute instead of an hour. That trade — agility priced in queries — is the whole TTL decision.</p>
+<p><img alt="TTL" src="assets/dns_ttl.png" /></p>
+<p><img alt="QPS" src="assets/dns_qps.png" /></p>
+<p>Caching is also what makes the latency work. Model a hit at 10 ms and a full hierarchy walk at 150 ms: mean resolution is 80 ms at a 50% hit rate, <strong>24 ms at 90%</strong>, 17 ms at 95%, 11.4 ms at 99%. Public resolvers report hit rates in the 80–95% range, which is why median DNS feels instant while the cold path — three sequential referrals, each a network round trip — takes 50–300 ms. The root itself is nearly irrelevant to user latency: root referrals are cacheable for up to two days, resolvers are shared across huge user populations, and measurement puts the average user at roughly <strong>one root query per day</strong>. The root system's ~1,754 anycast instances and ~100 billion queries/day are mostly misconfiguration noise, absorbed by anycast — the same address announced from everywhere, so each query lands on a nearby instance.</p>
+<p><img alt="Latency" src="assets/dns_latency.png" /></p>
+<p><img alt="Layers" src="assets/dns_layers.png" /></p>
+<h2>Why it breaks: staleness is the feature and the bug</h2>
+<p>Every DNS failure mode is TTL arithmetic wearing a costume. <strong>Failover</strong>: if your primary dies, clients keep using the cached address for up to one TTL — expected staleness TTL/2, worst case the full TTL. A 3,600 s TTL means up to an hour of traffic to a dead endpoint; that is why traffic-steering records run 30–60 s TTLs and pay the 60x query tax on purpose. <strong>The migration trap</strong>: lowering TTL does not take effect until the old, longer TTL expires on copies already cached. Going 3,600 → 60 s an hour before a cutover accomplishes nothing; you must lower it at least one full old-TTL period ahead. <strong>Clamping and ignoring</strong>: some resolvers enforce minimum TTLs, some clients cache beyond TTL, and long-lived processes that resolve once at startup never re-resolve at all — your 60 s TTL is a request, not a guarantee. <strong>Negative caching</strong>: NXDOMAIN answers are cached too (per the SOA negative TTL), so a name created seconds after a typo-check can stay "nonexistent" for minutes. And <strong>round-robin is not load balancing</strong>: one resolver's cached answer serves all its users for the TTL, so distribution is lumpy by resolver size, not by request.</p>
+<p>The interview-plus-real-world answer: set TTL by the failover you need, not by habit — 30–60 s for steering, 300 s for active records, 3,600 s+ for stable ones; lower TTL a full old-TTL before any planned change; put a stable name in front of changing infrastructure so the record you must move is the one with the short TTL; and never design a failover that requires DNS to be faster than its cache.</p>
+<h2>Takeaways</h2>
+<ul>
+<li>DNS is a hierarchy (root → TLD → authoritative) fronted by recursive-resolver caches; TTL expiry is the only coherence mechanism. No invalidation exists.</li>
+<li>Queries per resolver per day = 86,400 / TTL: <strong>1,440 at 60 s, 24 at 3,600 s</strong>. At 100k resolvers that is 1,667 vs 28 authoritative qps — agility costs 60x the queries.</li>
+<li>With a 10 ms hit and 150 ms miss, mean resolution is <strong>24 ms at 90% hits, 11.4 ms at 99%</strong>. Caching, not root speed, makes DNS feel instant (~1 root query/user/day).</li>
+<li>Staleness after a change averages TTL/2 and worst-cases at the full TTL; lowering TTL only takes effect after the old TTL expires — plan cutovers one old-TTL ahead.</li>
+<li>Resolvers may clamp TTLs and clients may ignore them; round-robin DNS distributes by resolver, not by request. Design failover around the cache, not against it.</li>
+</ul>
+<p><em>Season 6, Part 1 — names, identity, and trust. Companion notebook: <code>dns_ttl_measured.ipynb</code> — TTL query math, hit-rate latency, and staleness windows, all runnable. Honesty note: query/latency figures are stated-model arithmetic (10 ms hit, 150 ms miss, 100k resolvers); hit-rate ranges, root instance/query counts, and the ~1 root query/user/day figure are from published resolver and root-DNS measurements cited in research. Follow along on dev.to for Part 2 — same format, one concept per part, numbers first.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/dns_ttl_measured.ipynb">dns_ttl_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
