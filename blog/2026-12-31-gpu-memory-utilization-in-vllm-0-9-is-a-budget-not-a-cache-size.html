@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPU Memory Utilization in vLLM: 0.9 Is a Budget, Not a Cache Size | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>GPU Memory Utilization in vLLM: 0.9 Is a Budget, Not a Cache Size</h1>
+<div class="meta">2026-12-31 &middot; GDE #43 extension / gpu_memory_utilization in vLLM (72GiB budget, 53GiB KV 434k tok, +0.01=6554 tok, 235B case 5.5GiB KV)</div>
+<article class="post">
+<p>Everyone turns this knob first and understands it last. <code>gpu_memory_utilization=0.9</code> does not mean "90% of the GPU becomes KV cache." It means vLLM may spend 90% of the GPU on <em>everything</em> — weights, activations, CUDA graphs, and only then KV cache with whatever is left. On an 80 GiB GPU serving an 8B BF16 model, that remainder is 53 GiB, about 434k tokens of KV at 128 KiB per token. The other 19 GiB was spent before your first request arrived.</p>
+<h2>The ELI5 version</h2>
+<p>Think of the GPU as a warehouse and the utilization fraction as your lease: 0.9 leases you 72 of 80 GiB. But the model itself is furniture that moves in first — 16 GiB of weights for an 8B BF16 model — plus activation workspace and CUDA graph pools, call it 3 GiB. Only the empty floor that remains, 53 GiB, becomes shelves for KV cache. vLLM figures this out at startup by profiling: it loads the weights, runs a dummy forward pass to measure the activation peak, subtracts both from your leased budget, and divides the remainder into KV blocks. That is why the startup log prints a KV cache size you never explicitly asked for — you asked for a budget, and the cache is the change.</p>
+<p><img alt="Stack" src="assets/vllm_mem_stack.png" /></p>
+<h2>The measured arithmetic</h2>
+<p>The whole mechanism is one subtraction:</p>
+<p><strong>KV cache = total × utilization − (weights + activation peak + non-torch overhead + CUDA graphs)</strong></p>
+<p>For the 80 GiB / 19 GiB-fixed setup, sweeping the knob gives 45 GiB of KV at 0.80, 49 at 0.85, <strong>53 at the 0.90 default</strong>, 57 at 0.95, and 59.4 at 0.98 — 369k to 487k tokens at 128 KiB/token. Each +0.01 of utilization buys exactly 0.8 GiB, about <strong>6,554 tokens</strong>. Linear, boring, and exactly the point: there is no magic threshold, just rent.</p>
+<p><img alt="Remainder" src="assets/vllm_mem_remainder.png" /></p>
+<p>Where it gets interesting is leverage. The same +0.05 turn (0.85 → 0.90) grows KV by 8.2% when fixed costs are 19 GiB — but by <strong>50%</strong> when fixed costs are 60 GiB (8 → 12 GiB), because the remainder is small and the knob moves it proportionally more. This is the trap behind a real reported case: a 235B MoE with ~110 GiB of weights on a 140 GiB H200 at utilization 0.92 got a 128.8 GiB budget, leaving 18.8 GiB for activations <em>and</em> KV — and the actual KV cache came out to <strong>5.5 GiB</strong>. The operator had set 0.92 expecting a fat cache and got a thimble, because the weights had already eaten the lease.</p>
+<p><img alt="Leverage" src="assets/vllm_mem_leverage.png" /></p>
+<h2>Why it breaks: two beliefs, both wrong</h2>
+<p><strong>"It's a fraction of free memory."</strong> No — it is a fraction of <em>total</em> memory, checked against free memory only as a sanity gate. Put a 10 GiB neighbor process on the GPU and start vLLM at the default 0.9: it requests 72 GiB, only 70 GiB is free, and startup fails — even though 0.9 "of what's left" would have fit fine. This is the single most common co-location surprise.</p>
+<p><strong>"It coordinates across instances."</strong> No — the docs say it plainly: the limit is per-instance, and vLLM does not coordinate with another engine on the same GPU. Two engines at 0.45 each request 72 GiB combined and fit. Two engines at the 0.9 default request 144 GiB from an 80 GiB card; the second one dies at startup, and the error rarely tells you the first engine is the reason. Splitting a GPU is your arithmetic to get right.</p>
+<p><img alt="Colocation" src="assets/vllm_mem_colocation.png" /></p>
+<p>The third failure mode is the top end. Pushing to 0.98 leaves 1.6 GiB of headroom on an 80 GiB card for everything the profiler did not measure: fragmentation, a longer-than-profiled activation spike, a second CUDA context, NCCL buffers. The profiler measures a dummy batch, not your worst real one. That is why the default is 0.9 and not 0.99 — the 8 GiB you "waste" is insurance against an OOM at 3 a.m. under a traffic shape startup never saw. If you need deterministic cache sizing instead of a budget, newer vLLM exposes <code>kv_cache_memory_bytes</code>, which sets the cache directly and ignores the fraction entirely — the right tool when you have already done this arithmetic yourself.</p>
+<h2>What to do with this</h2>
+<ul>
+<li><strong>Size from the remainder, not the fraction.</strong> Budget = total × utilization; KV = budget − fixed. If you cannot state your fixed costs, read them from the startup log before touching the knob.</li>
+<li><strong>Big model, small remainder: the knob is leverage.</strong> Near the weights-fit boundary, +0.02 can be +25% KV — and −0.02 can be a startup failure. Tune in hundredths, not tenths.</li>
+<li><strong>Co-locating? Sum the fractions yourself</strong>, and remember neighbors outside vLLM count against free memory, not against the fraction.</li>
+<li><strong>Keep the headroom.</strong> 0.90–0.95 is the sane band; past that you are trading crash insurance for a few thousand tokens.</li>
+</ul>
+<h2>Takeaways</h2>
+<p><code>gpu_memory_utilization</code> is a lease on total GPU memory, per instance, with no coordination. Weights and activations move in first; KV cache gets the remainder — 53 of 72 GiB in our 8B example, 5.5 GiB in the 235B cautionary tale. Each +0.01 on an 80 GiB card is 0.8 GiB, ~6,554 tokens at 128 KiB/token. Set the budget with the subtraction in mind, and the startup log stops being a surprise.</p>
+<p><em>Companion notebook: <code>vllm_memory_utilization_measured.ipynb</code> — every number above, reproducible.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/vllm_memory_utilization_measured.ipynb">vllm_memory_utilization_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
