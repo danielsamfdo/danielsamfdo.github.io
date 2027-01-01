@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 6, Part 3: Anycast: One IP Address in 300 Cities | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 6, Part 3: Anycast: One IP Address in 300 Cities</h1>
+<div class="meta">2027-01-01 &middot; System design (Season 6, Part 3 — anycast, 39ms floor cross-country vs 4ms metro, 300Gbps catchment 28.5 vs 1.8 median)</div>
+<article class="post">
+<p>There are 13 DNS root server addresses. There are also more than 1,500 root server machines. Both statements are true, and the trick that reconciles them — anycast — is quietly responsible for a large share of the internet feeling fast. One IP address, announced from hundreds of places at once, and routing delivers your packet to whichever copy is closest. No client logic, no DNS steering, no load balancer in the path. Just BGP doing what BGP always does.</p>
+<h2>The ELI5 version</h2>
+<p>Unicast is a phone number that rings one house. Anycast is a phone number that rings the nearest pizza shop — same number everywhere, and the phone network decides which shop "nearest" means. Mechanically: you configure the same service address on servers in Frankfurt, Ashburn, and Singapore, and each site announces the covering prefix (usually a /24, the smallest prefix the global routing table accepts) into BGP. Every router on the internet now sees multiple paths to that prefix and picks its one best path by the usual rules — local preference, AS-path length, policy. The set of clients landing on a given site is its <em>catchment</em>, and catchments follow routing policy, not geography. Load is not an input. That sentence explains both the magic and every anycast incident you have ever read about.</p>
+<p><img alt="Latency" src="assets/anycast_latency.png" /></p>
+<h2>The measured arithmetic</h2>
+<p>Why bother? Distance is latency, and light in fiber moves about 200 km per millisecond. A cross-country path of 3,900 km has a round-trip floor of 39 ms and typically lands near 62 ms. A same-metro anycast instance 20 km away floors at 0.2 ms and typically answers in ~4 ms. That is a <strong>~58 ms saving on every round trip</strong>, before TLS, before HTTP, before your application runs — which is why DNS resolvers like 1.1.1.1 and 8.8.8.8, CDN edges, and all 13 root letters are anycast. Season 6 Part 1 showed DNS riding on TTLs; this is the layer underneath making the first query cheap.</p>
+<p>Returns diminish predictably. Nearest-PoP distance shrinks roughly with the square root of PoP count, so going from 1 to 20 PoPs cuts typical RTT from ~166 ms to ~40 ms, while 100 to 300 PoPs only buys ~20 ms to ~13 ms. Twenty well-placed sites capture most of the win; the next 280 are about resilience and attack absorption, not speed.</p>
+<p><img alt="PoPs" src="assets/anycast_pops.png" /></p>
+<h2>Why it breaks</h2>
+<p><strong>Catchments are not load balancers.</strong> Aim a 300 Gbps DDoS at an anycast address with 100 PoPs and it does not split into 100 × 3 Gbps. Catchments are unequal — in a Zipf-shaped simulation the busiest PoP takes 28.5 Gbps, the median takes 1.8 Gbps, and only 4 of 100 exceed 10 Gbps. That is still a spectacular defense (no single site eats 300 Gbps), but you must provision scrubbing for the busiest catchment, not the average.</p>
+<p><img alt="DDoS" src="assets/anycast_ddos.png" /></p>
+<p><strong>State hates reroutes.</strong> DNS over UDP is one question, one answer — perfect anycast cargo. A long-lived TCP connection is not: if BGP shifts mid-connection, packets land on a site that has never seen the flow, and the connection resets. Operators mitigate with flow-consistent routing and by keeping anycast at the edge (terminate TLS near the user, then use private backbone to origin), but the failure mode is structural.</p>
+<p><strong>Failover is fast, not instant.</strong> When a site dies and withdraws its announcement, BGP reconverges in roughly 30–90 seconds. Compare DNS-based failover: with a 300-second TTL, clients wait 150 seconds on average and 300 at worst. Anycast wins, but "automatic" still means a minute of shifted catchments landing on neighbors that must have headroom for them.</p>
+<p><img alt="Failover" src="assets/anycast_failover.png" /></p>
+<h2>Interview plus real world</h2>
+<p>In an interview, anycast is the correct answer to "how do you make DNS/global entry points fast and resilient without client changes?" — then immediately name the three caveats: catchment imbalance, stateful-flow resets, and convergence time. In production, the pattern is anycast at the edge for stateless or short-lived traffic (DNS, CDN, DDoS absorption), with state pinned after the first hop. If your design needs per-request load awareness, anycast is the wrong tool; it is a routing trick, not a scheduler.</p>
+<h2>Takeaways</h2>
+<p>Anycast puts one IP in many places and lets BGP pick the nearest copy: ~58 ms saved versus cross-country unicast, 20 PoPs capturing most of the latency win, 13 root letters served by 1,500+ machines. The costs are unequal catchments (28.5 Gbps busiest vs 1.8 median under a 300 Gbps attack), TCP resets on reroute, and 30–90 second convergence. Use it where traffic is stateless and global; pin state after the edge.</p>
+<p>Follow along on dev.to for Season 6, Part 4 — one system-design concept, plainly, every day.</p>
+<p><em>Companion notebook: <code>anycast_measured.ipynb</code> — every number above, reproducible.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/anycast_measured.ipynb">anycast_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
