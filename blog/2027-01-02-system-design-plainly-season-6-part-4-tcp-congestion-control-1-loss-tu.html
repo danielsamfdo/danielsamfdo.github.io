@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Design, Plainly — Season 6, Part 4: TCP Congestion Control: 1% Loss Turns 1 Gbps Into 1.4 Mbps | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>System Design, Plainly — Season 6, Part 4: TCP Congestion Control: 1% Loss Turns 1 Gbps Into 1.4 Mbps</h1>
+<div class="meta">2027-01-02 &middot; System design (Season 6, Part 4 — TCP congestion control, Mathis 1.42Mbps@1% loss 100ms, BDP 12.5MB@1Gbpsx100ms, bufferbloat 800ms)</div>
+<article class="post">
+<p>Your link is 1 Gbps. Your transfer runs at 1.4 Mbps. Nothing is broken — a loss-based congestion controller on a 100 ms path with 1% packet loss is <em>supposed</em> to do that. The Mathis formula caps it there: throughput ≈ (MSS ÷ RTT) × 1.22 ÷ √loss, and at MSS 1460 bytes, RTT 100 ms, loss 1%, that is <strong>1.42 Mbps</strong> regardless of how fat the pipe is. Congestion control — the algorithm deciding how much data may be unacknowledged in flight — is the invisible governor on every connection you run.</p>
+<h2>The ELI5 version</h2>
+<p>TCP cannot see the network; it can only guess how much to send before acknowledgements return. Send too little and the pipe idles; send too much and queues overflow, packets drop, and everyone retransmits. The amount that exactly fills a path is the bandwidth-delay product: bandwidth × RTT. A 1 Gbps path at 100 ms needs <strong>12.5 MB in flight</strong>; 10 Gbps at 80 ms needs 100 MB. A legacy 64 KiB window on that 100 ms path caps throughput at 5.24 Mbps — window ÷ RTT is a hard ceiling no link upgrade can move.</p>
+<p><img alt="BDP" src="assets/tcp_bdp.png" /></p>
+<h2>The measured arithmetic</h2>
+<p>Classic loss-based control (Reno, and its modern descendant CUBIC, the Linux default) treats every dropped packet as proof of congestion: grow the window until loss, cut it by 30% (CUBIC's β=0.7), repeat. The sawtooth's average is the Mathis bound, and it is brutal about loss. At 100 ms RTT: 4% loss → 0.71 Mbps, 1% → 1.42 Mbps, 0.1% → 4.51 Mbps, 0.01% → 14.25 Mbps, and even one loss in a million packets caps you at 142 Mbps. To actually fill 1 Gbps at 100 ms, loss must stay below <strong>2×10⁻⁸</strong> — two packets per hundred million. On a clean datacenter path that is plausible; on Wi-Fi, mobile, or a long-haul link with random loss, loss-based control reads noise as congestion and throttles itself to a rounding error of capacity.</p>
+<p><img alt="Mathis" src="assets/tcp_mathis.png" /></p>
+<p>BBR (Bottleneck Bandwidth and RTT, Google 2016) takes the other approach: measure the path instead of provoking it. It continuously estimates bottleneck bandwidth from delivery rate and propagation delay from minimum RTT, then paces packets at that rate with inflight capped near the BDP. Random loss barely moves the model, so BBR holds near capacity on lossy long paths where CUBIC collapses — at the cost of more retransmissions and fairness questions when BBR and CUBIC flows share a shallow buffer.</p>
+<p><img alt="Sawtooth" src="assets/tcp_sawtooth.png" /></p>
+<h2>Why it breaks: bufferbloat</h2>
+<p>Loss-based control <em>needs</em> a queue to fill before it gets its signal, and modern routers ship enormous buffers. A full 1 MB buffer on a 10 Mbps uplink adds <strong>800 ms</strong> of queueing delay; 8 MB adds 6.4 seconds. Throughput looks perfect on a speed test while voice calls and games fall apart — latency under load, not idle ping, is the diagnostic. CUBIC in a deep buffer will happily fill it and hold RTT hundreds of milliseconds above the path minimum for every flow sharing the queue. BBR's pacing keeps queues near empty by design, which is most of its real-world win on home uplinks. The interview version: "why is the network slow when bandwidth is fine?" — because the bottleneck queue is full, and the algorithm filling it only stops at loss.</p>
+<p><img alt="Bufferbloat" src="assets/tcp_bufferbloat.png" /></p>
+<p>Fairness is the other break. Congestion control is a cooperative protocol run by competitors: a flow that cuts less on loss, or opens more parallel connections, takes more than its share. That is why browsers open multiple connections, why download managers advertise "16 threads," and why any new algorithm is judged as much on how it treats CUBIC neighbours as on its own throughput.</p>
+<h2>What to do with this</h2>
+<ul>
+<li><strong>Check the algorithm before the link:</strong> <code>sysctl net.ipv4.tcp_congestion_control</code> — CUBIC is the default almost everywhere; BBR is one sysctl away on Linux (plus <code>fq</code> pacing).</li>
+<li><strong>Size windows to the BDP:</strong> socket buffers below bandwidth × RTT cap throughput at window ÷ RTT, whatever the link says.</li>
+<li><strong>Measure latency under load.</strong> Idle ping 20 ms, loaded ping 800 ms means bufferbloat — fix the queue (AQM like fq_codel, or BBR senders), not the bandwidth.</li>
+<li><strong>Long, lossy path?</strong> The Mathis bound is your forecast for loss-based flows; if 1.4 Mbps at 1% loss is unacceptable, the fix is the algorithm, not retransmission tuning.</li>
+</ul>
+<h2>Takeaways</h2>
+<p>Throughput is window ÷ RTT, the window that fills a path is the BDP (12.5 MB for 1 Gbps × 100 ms), and loss-based control's sawtooth averages to the Mathis bound — 1.42 Mbps at 1% loss and 100 ms, needing loss below 2×10⁻⁸ to fill a gigabit. CUBIC finds capacity by overflowing queues, which is also what creates bufferbloat (800 ms from a 1 MB buffer at 10 Mbps); BBR models the path and paces to it, trading retransmissions and fairness complexity for throughput on lossy paths and near-empty queues.</p>
+<p><em>Next in Season 6: more of the network path, plainly. Follow along on dev.to for the next part — and the companion notebook <code>tcp_congestion_measured.ipynb</code> reproduces every number above.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/tcp_congestion_measured.ipynb">tcp_congestion_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>

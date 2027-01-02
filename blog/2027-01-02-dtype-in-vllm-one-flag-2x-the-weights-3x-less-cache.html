@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dtype in vLLM: One Flag, 2x the Weights, 3x Less Cache | Daniel Sam Pete Thiyagu</title>
+<style>
+:root{--ink:#17202a;--muted:#5e6a75;--line:#dfe5ea;--surface:#f7f9fb;--panel:#fff;
+--accent:#0f766e;--accent-dark:#134e4a;--shadow:0 18px 45px rgba(23,32,42,.08);--radius:8px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--ink);background:var(--surface);
+font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+a{color:var(--accent-dark);text-decoration:none}a:hover{color:var(--accent)}
+.nav{position:sticky;top:0;z-index:10;background:rgba(247,249,251,.92);
+border-bottom:1px solid rgba(223,229,234,.8);backdrop-filter:blur(18px)}
+.nav-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.nav-inner .brand{font-weight:700;margin-right:auto}
+.nav-inner a{font-size:14px}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 20px 56px}
+h1{font-size:34px;line-height:1.25;margin:8px 0 12px}
+.meta{color:var(--muted);font-size:14px;margin-bottom:20px}
+.post p,.post li{font-size:17px;line-height:1.75}
+.post h2{font-size:24px;margin:34px 0 10px}.post h3{font-size:19px;margin:26px 0 8px}
+.post img{max-width:100%;border-radius:var(--radius);box-shadow:var(--shadow);margin:18px 0 4px}
+code{background:#eef3f6;padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:#0e2430;color:#e6f2f0;padding:14px 16px;border-radius:var(--radius);overflow:auto;font-size:14px}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{border-left:4px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:28px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;box-shadow:var(--shadow)}
+.card h3{margin:4px 0 8px;font-size:18px;line-height:1.35}
+.card .d{color:var(--muted);font-size:13px}
+.card .t{display:inline-block;font-size:12px;background:#e6f4f1;color:var(--accent-dark);
+border-radius:20px;padding:2px 10px;margin-top:8px}
+.res{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:14px 18px;margin:26px 0}
+.res h3{margin:0 0 6px;font-size:16px}
+.back{font-size:14px}
+</style>
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-X4D6KVEECF"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-X4D6KVEECF');</script></head><body>
+<nav class="nav"><div class="nav-inner">
+<a class="brand" href="/">Daniel Sam Pete Thiyagu</a>
+<a href="/#impact">Impact</a><a href="/#experience">Experience</a><a href="/blog/">Blog</a><a href="/#contact">Contact</a>
+</div></nav>
+<main class="wrap">
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+<h1>dtype in vLLM: One Flag, 2x the Weights, 3x Less Cache</h1>
+<div class="meta">2027-01-02 &middot; GDE #45 extension / dtype in vLLM (FP32 weights 32 vs 16GiB, KV 147k vs 434k tokens 2.94x fewer, decode floor 10.7 vs 5.3ms, FP16 max 65504)</div>
+<article class="post">
+<p><code>--dtype</code> looks like a footnote. It is a capacity decision. On an 80 GiB GPU serving an 8B model, switching from BF16 to FP32 doubles the weights from 16 GiB to 32 GiB, doubles every KV token from 128 KiB to 256 KiB, and leaves you with <strong>147k cache tokens instead of 434k — 2.9x fewer</strong> — while halving your single-stream decode ceiling from ~188 to ~94 tokens/s. One flag, taxed three times.</p>
+<h2>The ELI5 version</h2>
+<p>Every number in the model is stored in a box. BF16 and FP16 boxes hold 2 bytes; FP32 boxes hold 4. Bigger boxes are more precise, but everything gets heavier: the model on disk, the model in memory, the cache of past tokens, and the stream of bytes the GPU must read to produce each new token. vLLM's default, <code>--dtype auto</code>, quietly protects you from the heaviest option: a model whose config says FP32 or FP16 is served in FP16, and a BF16 model stays BF16. You only get FP32 if you explicitly ask for <code>--dtype float32</code> (or its alias <code>float</code>) — and people do, usually while debugging, then forget to take it out.</p>
+<p><img alt="Weights" src="assets/dtype_weights.png" /></p>
+<h2>The measured arithmetic</h2>
+<p>Take the standard setup from this series: 80 GiB card, <code>gpu_memory_utilization=0.9</code>, so 72 GiB for weights, activations, and KV cache. In BF16: 16 GiB of weights, ~3 GiB of overhead, 53 GiB of cache at 128 KiB/token = <strong>434,176 tokens</strong>. In FP32 the budget is squeezed from both sides — weights grow to 32 GiB and activations roughly double — so the cache shrinks to 36 GiB, and each token in it costs 256 KiB because <code>--kv-cache-dtype auto</code> follows the model dtype. 36 GiB ÷ 256 KiB = <strong>147,456 tokens, 34% of what you had</strong>. Concurrency at a 4K average request falls from ~106 sequences to ~36.</p>
+<p><img alt="KV tokens" src="assets/dtype_kv_tokens.png" /></p>
+<p><img alt="Budget" src="assets/dtype_budget.png" /></p>
+<p>The third tax is bandwidth. Decode at small batch is bound by reading the weights: at ~3 TB/s of HBM bandwidth, 16 GB of BF16 weights impose a 5.3 ms/token floor (~188 tok/s ceiling at batch 1); 32 GB of FP32 imposes 10.7 ms (~94 tok/s). Batching amortizes the read, which is why FP32 hurts latency-sensitive small-batch serving most and barely shows in saturated offline throughput — the same reason it survives unnoticed in benchmarks and then bites in production.</p>
+<h2>Why it breaks: FP16 vs BF16 is the real choice</h2>
+<p>FP32 is almost never the right serving dtype; the live decision is between the two 2-byte formats, and they trade range against precision. FP16 has 10 mantissa bits (relative step ~0.05%) but overflows at <strong>65,504</strong> — one activation outlier above that becomes infinity, and infinities poison everything downstream. BF16 has only 7 mantissa bits (~0.4% steps) but keeps FP32's exponent range, reaching ~3.4e38. That is why modern checkpoints ship in BF16: training already survived its coarser rounding, and serving inherits the overflow immunity. Forcing <code>--dtype float16</code> on a BF16-trained model buys precision the weights never had and risks the overflow they were trained to avoid; forcing BF16 on an FP16-era model is usually safe but can shift outputs measurably. Match the checkpoint unless you have evals proving otherwise.</p>
+<p><img alt="Range" src="assets/dtype_range.png" /></p>
+<p>Two more traps. First, <code>auto</code> is not "as stored": an FP32 checkpoint silently serves as FP16, so "we serve FP32" is often false even when the config says so — check the startup log's resolved dtype, not the model card. Second, dtype interacts with quantization: AWQ/GPTQ/FP8 weights dequantize into the activation dtype, so the flag still sets activation and KV size even when the weights are 4-bit. The KV cache has its own knob (<code>--kv-cache-dtype fp8</code> halves the 128 KiB token) — that is the lever to pull when cache is the constraint, not a wider model dtype.</p>
+<h2>What to do with this</h2>
+<ul>
+<li><strong>Leave <code>--dtype auto</code></strong> unless you are debugging numerics; if you forced <code>float32</code>, treat it as a temporary state with a ticket to remove it.</li>
+<li><strong>Verify the resolved dtype in the startup log</strong> — <code>auto</code> downgrades FP32 configs to FP16 without asking.</li>
+<li><strong>Serve the checkpoint's native 2-byte format.</strong> BF16 weights in FP16 risk overflow at 65,504; the precision gain is imaginary.</li>
+<li><strong>Want more cache? Shrink the token, not the model:</strong> <code>--kv-cache-dtype fp8</code> takes 128 KiB/token to 64 KiB and roughly doubles token capacity.</li>
+</ul>
+<h2>Takeaways</h2>
+<p><code>--dtype</code> sets three sizes at once: weights (16 vs 32 GiB for 8B), KV bytes per token (128 vs 256 KiB), and the weight-read floor per token (5.3 vs 10.7 ms). FP32 therefore costs 2.9x of your cache tokens (434k → 147k) and half your small-batch decode ceiling, for precision serving rarely needs. The default <code>auto</code> already refuses FP32 on your behalf; the remaining choice, FP16 vs BF16, is range (65,504 vs 3.4e38) against precision (0.05% vs 0.4% steps) — and the checkpoint has already made it.</p>
+<p><em>Companion notebook: <code>vllm_dtype_measured.ipynb</code> — every number above, reproducible.</em></p>
+</article>
+<div class="res"><h3>Companion notebook</h3><p><a href="assets/vllm_dtype_measured.ipynb">vllm_dtype_measured.ipynb</a> — the runnable tutorial for this post (download, or open it in Colab/Jupyter).</p></div>
+<p class="back"><a href="/blog/">&larr; All posts</a></p>
+</main></body></html>
